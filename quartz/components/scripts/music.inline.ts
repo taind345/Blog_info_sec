@@ -61,16 +61,32 @@ interface BgmGlobalState {
   initialized: boolean
 }
 
-// 1. Falling rain streaks (airborne atmosphere, fine & delicate)
+// 1. 3D Multi-Plane Falling Rain Streak
 interface RainStreak {
   x: number
   y: number
-  l: number
+  z: number // 0.18 (far) -> 1.0 (near camera)
+  len: number
   speed: number
-  alpha: number
+  vxOffset: number
 }
 
-// 2. Glass water droplets (small beads on screen, trickling down)
+// 1b. 3D Perspective Ground/Surface Splash Ring & Crown
+interface RainSplash {
+  active: boolean
+  x: number
+  y: number
+  life: number
+  maxLife: number
+  maxRx: number
+  z: number
+  p1vx: number
+  p1vy: number
+  p2vx: number
+  p2vy: number
+}
+
+// 2. Glass water droplets (3D condensation beads on screen, trickling down)
 interface GlassDrop {
   x: number
   y: number
@@ -132,21 +148,36 @@ class CyberWeatherEngine {
   isSoundRunning: boolean = false
 
   // Atmospheric Particles (Pre-allocated Static Pools)
-  streaks: RainStreak[] = []
+  farStreaks: RainStreak[] = []
+  midStreaks: RainStreak[] = []
+  nearStreaks: RainStreak[] = []
+  splashes: RainSplash[] = []
+  splashCursor: number = 0
   glassDrops: GlassDrop[] = []
   snowflakes: Snowflake[] = []
   activeLightning: ActiveLightning | null = null
 
   width: number = 0
   height: number = 0
+  dpr: number = 1
+  isMobile: boolean = false
+  isDark: boolean = true
+  isReducedMotion: boolean = false
+  isOverlayPaused: boolean = false
+
   nextLightningTime: number = 0
   frameCounter: number = 0
   isTabVisible: boolean = true
-  resizeTimeout: any = null
+  resizeTimeout: ReturnType<typeof setTimeout> | null = null
   isScrolling: boolean = false
-  scrollTimeout: any = null
+  scrollTimeout: ReturnType<typeof setTimeout> | null = null
+  lastScrollY: number = 0
+  scrollVelocity: number = 0
+  pointerOffsetTarget: number = 0
+  pointerOffset: number = 0
   lastRenderTime: number = 0
-  readonly TARGET_FPS_INTERVAL: number = 24 // ~42 FPS target: smooth & cuts GPU/CPU load in half
+  adaptiveInterval: number = 16.7
+  slowFramesCount: number = 0
 
   constructor() {
     const savedMode = localStorage.getItem("weather_mode") as WeatherMode | null
@@ -156,10 +187,51 @@ class CyberWeatherEngine {
       const legacy = localStorage.getItem("weather_active")
       this.weatherMode = legacy === "false" ? "off" : "rain"
     }
+    this.syncThemeCache()
+    this.isReducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
   }
 
   get isWeatherActive(): boolean {
     return this.weatherMode !== "off"
+  }
+
+  syncThemeCache = () => {
+    this.isDark = document.documentElement.getAttribute("saved-theme") !== "light"
+  }
+
+  shouldRunLoop(): boolean {
+    return (
+      this.weatherMode !== "off" &&
+      this.isTabVisible &&
+      !this.isReducedMotion &&
+      !this.isOverlayPaused
+    )
+  }
+
+  startLoop() {
+    if (!this.shouldRunLoop() || this.animFrameId !== null) return
+    this.lastTime = 0
+    this.lastRenderTime = 0
+    this.animFrameId = requestAnimationFrame(this.loop)
+  }
+
+  stopLoop() {
+    if (this.animFrameId !== null) {
+      cancelAnimationFrame(this.animFrameId)
+      this.animFrameId = null
+    }
+    this.lastTime = 0
+  }
+
+  setOverlayPaused(paused: boolean) {
+    this.isOverlayPaused = paused
+    if (paused) {
+      this.stopLoop()
+    } else if (this.shouldRunLoop()) {
+      this.startLoop()
+    }
   }
 
   initDOM() {
@@ -168,120 +240,226 @@ class CyberWeatherEngine {
 
     const canvasChanged = this.canvas !== canvas || !this.ctx
     this.canvas = canvas
+    this.syncThemeCache()
+    this.lastScrollY = window.scrollY || 0
 
     if (canvasChanged) {
       this.ctx = canvas.getContext("2d", { alpha: true })
-      this.resize()
+      this.resize(true)
     }
 
     window.removeEventListener("resize", this.handleResize)
-    window.addEventListener("resize", this.handleResize)
+    window.addEventListener("resize", this.handleResize, { passive: true })
 
     window.removeEventListener("scroll", this.handleScroll)
     window.addEventListener("scroll", this.handleScroll, { passive: true })
 
+    window.removeEventListener("pointermove", this.handlePointerMove)
+    if (!this.isMobile) {
+      window.addEventListener("pointermove", this.handlePointerMove, { passive: true })
+    }
+
     document.removeEventListener("visibilitychange", this.handleVisibility)
     document.addEventListener("visibilitychange", this.handleVisibility)
 
+    document.removeEventListener("themechange", this.syncThemeCache)
+    document.addEventListener("themechange", this.syncThemeCache)
+
     if (this.weatherMode !== "off") {
       this.canvas.classList.add("is-active")
-      if (!this.animFrameId && this.isTabVisible) {
-        this.lastTime = 0
-        this.loop(performance.now())
-      }
+      this.startLoop()
     } else {
       this.canvas.classList.remove("is-active")
+      this.stopLoop()
     }
 
     this.updateButtons()
     this.updateSnowman()
   }
 
+  handlePointerMove = (e: PointerEvent) => {
+    if (this.isMobile || this.width <= 0) return
+    const norm = e.clientX / this.width - 0.5
+    this.pointerOffsetTarget = norm * 1.4
+  }
+
   handleScroll = () => {
+    const nowY = window.scrollY || 0
+    const dy = nowY - this.lastScrollY
+    this.lastScrollY = nowY
+    this.scrollVelocity = Math.max(-24, Math.min(24, this.scrollVelocity + dy * 0.12))
+
     this.isScrolling = true
-    clearTimeout(this.scrollTimeout)
+    if (this.scrollTimeout) clearTimeout(this.scrollTimeout)
     this.scrollTimeout = setTimeout(() => {
       this.isScrolling = false
-    }, 100)
+    }, 110)
   }
 
   handleVisibility = () => {
     this.isTabVisible = !document.hidden
-    if (this.isTabVisible && this.weatherMode !== "off" && !this.animFrameId) {
-      this.lastTime = 0
-      this.loop(performance.now())
+    if (this.shouldRunLoop()) {
+      this.startLoop()
+    } else {
+      this.stopLoop()
     }
   }
 
   handleResize = () => {
-    clearTimeout(this.resizeTimeout)
+    if (this.resizeTimeout) clearTimeout(this.resizeTimeout)
     this.resizeTimeout = setTimeout(() => {
-      this.resize()
+      this.resize(false)
     }, 150)
   }
 
-  resize() {
+  private seedPools() {
+    const w = this.width
+    const h = this.height
+    const farCount = this.isMobile ? 26 : 55
+    const midCount = this.isMobile ? 20 : 40
+    const nearCount = this.isMobile ? 10 : 22
+
+    this.farStreaks = []
+    for (let i = 0; i < farCount; i++) {
+      const z = 0.18 + Math.random() * 0.2
+      this.farStreaks.push({
+        x: Math.random() * (w + 140) - 70,
+        y: Math.random() * h,
+        z,
+        len: 8 + Math.random() * 6,
+        speed: 7 + Math.random() * 4,
+        vxOffset: (Math.random() - 0.5) * 0.18,
+      })
+    }
+
+    this.midStreaks = []
+    for (let i = 0; i < midCount; i++) {
+      const z = 0.42 + Math.random() * 0.28
+      this.midStreaks.push({
+        x: Math.random() * (w + 160) - 80,
+        y: Math.random() * h,
+        z,
+        len: 16 + Math.random() * 10,
+        speed: 14 + Math.random() * 6,
+        vxOffset: (Math.random() - 0.5) * 0.26,
+      })
+    }
+
+    this.nearStreaks = []
+    for (let i = 0; i < nearCount; i++) {
+      const z = 0.75 + Math.random() * 0.25
+      this.nearStreaks.push({
+        x: Math.random() * (w + 180) - 90,
+        y: Math.random() * h,
+        z,
+        len: 28 + Math.random() * 16,
+        speed: 23 + Math.random() * 8,
+        vxOffset: (Math.random() - 0.5) * 0.35,
+      })
+    }
+
+    const splashCount = this.isMobile ? 8 : 18
+    this.splashes = []
+    this.splashCursor = 0
+    for (let i = 0; i < splashCount; i++) {
+      this.splashes.push({
+        active: false,
+        x: 0,
+        y: 0,
+        life: 0,
+        maxLife: 16,
+        maxRx: 10,
+        z: 0.7,
+        p1vx: 0,
+        p1vy: 0,
+        p2vx: 0,
+        p2vy: 0,
+      })
+    }
+
+    const dropCount = this.isMobile ? 4 : 6
+    this.glassDrops = []
+    for (let i = 0; i < dropCount; i++) {
+      const y = Math.random() * h
+      this.glassDrops.push({
+        x: Math.random() * w,
+        y,
+        startY: y,
+        r: 1.0 + Math.random() * 1.25,
+        alpha: 0.34 + Math.random() * 0.24,
+        isDripping: Math.random() < 0.22,
+        dripDelay: Math.floor(60 + Math.random() * 220),
+        speed: 1.05 + Math.random() * 1.25,
+        wigglePhase: Math.random() * Math.PI * 2,
+        wiggleSpeed: 0.04 + Math.random() * 0.04,
+      })
+    }
+
+    const flakeCount = this.isMobile ? 24 : 46
+    this.snowflakes = []
+    for (let i = 0; i < flakeCount; i++) {
+      const depth = Math.random()
+      this.snowflakes.push({
+        x: Math.random() * w,
+        y: Math.random() * h,
+        r: 1.0 + depth * 2.1,
+        speedY: 0.65 + depth * 1.2,
+        driftSpeed: -0.3 + (Math.random() - 0.5) * 0.35,
+        swayPhase: Math.random() * Math.PI * 2,
+        swaySpeed: 0.015 + Math.random() * 0.02,
+        swayAmp: 0.6 + depth * 0.8,
+        alpha: 0.35 + depth * 0.55,
+      })
+    }
+  }
+
+  resize(forceSeed: boolean = false) {
     if (!this.canvas) return
+    const prevW = this.width
+    const prevH = this.height
+    const prevMobile = this.isMobile
+
     this.width = window.innerWidth
     this.height = window.innerHeight
+    this.isMobile = this.width <= 800 || (navigator.hardwareConcurrency ?? 8) <= 4
+    this.dpr = Math.min(window.devicePixelRatio || 1, this.isMobile ? 1 : 1.5)
+    this.adaptiveInterval = this.isMobile ? 28 : 16.7
 
-    this.canvas.width = this.width
-    this.canvas.height = this.height
+    this.canvas.width = Math.round(this.width * this.dpr)
+    this.canvas.height = Math.round(this.height * this.dpr)
     this.canvas.style.width = `${this.width}px`
     this.canvas.style.height = `${this.height}px`
 
-    // Pre-allocated Static Pool of Fine Rain Streaks (Tuned: 45 particles max, zero stutter)
-    if (this.streaks.length === 0) {
-      const streakCount = Math.min(48, Math.max(28, Math.floor((this.width * this.height) / 32000)))
-      for (let i = 0; i < streakCount; i++) {
-        this.streaks.push({
-          x: Math.random() * (this.width + 100) - 50,
-          y: Math.random() * this.height,
-          l: 10 + Math.random() * 12,
-          speed: 15 + Math.random() * 8,
-          alpha: 0.22 + Math.random() * 0.25,
-        })
-      }
+    if (this.ctx) {
+      this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
     }
 
-    // Pre-allocated Static Pool of Delicate Glass Droplets (Tuned: 10 particles max, zero stutter)
-    if (this.glassDrops.length === 0) {
-      const dropCount = Math.min(10, Math.max(6, Math.floor((this.width * this.height) / 130000)))
-      for (let i = 0; i < dropCount; i++) {
-        const y = Math.random() * this.height
-        this.glassDrops.push({
-          x: Math.random() * this.width,
-          y: y,
-          startY: y,
-          r: 0.85 + Math.random() * 1.15,
-          alpha: 0.32 + Math.random() * 0.25,
-          isDripping: Math.random() < 0.2,
-          dripDelay: Math.floor(60 + Math.random() * 240),
-          speed: 1.1 + Math.random() * 1.3,
-          wigglePhase: Math.random() * Math.PI * 2,
-          wiggleSpeed: 0.04 + Math.random() * 0.04,
-        })
-      }
+    if (
+      forceSeed ||
+      this.farStreaks.length === 0 ||
+      prevMobile !== this.isMobile ||
+      Math.abs(prevW - this.width) > 120 ||
+      Math.abs(prevH - this.height) > 120
+    ) {
+      this.seedPools()
     }
+  }
 
-    // Pre-allocated Static Pool of Realistic Snowflakes (Tuned: 45 particles max, zero stutter)
-    if (this.snowflakes.length === 0) {
-      const flakeCount = Math.min(50, Math.max(30, Math.floor((this.width * this.height) / 28000)))
-      for (let i = 0; i < flakeCount; i++) {
-        const depth = Math.random()
-        this.snowflakes.push({
-          x: Math.random() * this.width,
-          y: Math.random() * this.height,
-          r: 1.0 + depth * 2.2,
-          speedY: 0.65 + depth * 1.25,
-          driftSpeed: -0.3 + (Math.random() - 0.5) * 0.35,
-          swayPhase: Math.random() * Math.PI * 2,
-          swaySpeed: 0.015 + Math.random() * 0.02,
-          swayAmp: 0.6 + depth * 0.8,
-          alpha: 0.35 + depth * 0.55,
-        })
-      }
-    }
+  private spawnSplash(x: number, y: number, z: number) {
+    if (this.splashes.length === 0) return
+    const sp = this.splashes[this.splashCursor]
+    this.splashCursor = (this.splashCursor + 1) % this.splashes.length
+    sp.active = true
+    sp.x = x
+    sp.y = y
+    sp.life = 0
+    sp.maxLife = 12 + Math.random() * 6
+    sp.maxRx = 6 + z * 8
+    sp.z = z
+    sp.p1vx = -(0.6 + Math.random() * 0.8) * z
+    sp.p1vy = -(1.4 + Math.random() * 1.1) * z
+    sp.p2vx = (0.6 + Math.random() * 0.8) * z
+    sp.p2vy = -(1.3 + Math.random() * 1.1) * z
   }
 
   initRainAudio() {
@@ -348,6 +526,7 @@ class CyberWeatherEngine {
       if (this.canvas) this.canvas.classList.remove("is-active")
       this.stopAllAudio()
       this.activeLightning = null
+      this.stopLoop()
       if (this.ctx && this.canvas) {
         this.ctx.clearRect(0, 0, this.width, this.height)
       }
@@ -356,9 +535,8 @@ class CyberWeatherEngine {
     this.updateButtons()
     this.updateSnowman()
 
-    if (mode !== "off" && !this.animFrameId && this.isTabVisible) {
-      this.lastTime = 0
-      this.loop(performance.now())
+    if (this.shouldRunLoop()) {
+      this.startLoop()
     }
   }
 
@@ -398,14 +576,14 @@ class CyberWeatherEngine {
       quickBtn.classList.remove("is-weather-on", "is-rain-mode", "is-snow-mode")
       if (this.weatherMode === "rain") {
         quickBtn.classList.add("is-weather-on", "is-rain-mode")
-        quickBtn.title = "Thời tiết: Mưa kính & tia sét (Đang bật) - Bấm để chuyển sang Tuyết rơi"
+        quickBtn.title = "Thời tiết: Mưa 3D & tia sét (Đang bật) - Bấm để chuyển sang Tuyết rơi"
         if (quickIcon) quickIcon.textContent = "🌧️"
       } else if (this.weatherMode === "snow") {
         quickBtn.classList.add("is-weather-on", "is-snow-mode")
         quickBtn.title = "Thời tiết: Tuyết rơi & Giáng sinh (Đang bật) - Bấm để tắt"
         if (quickIcon) quickIcon.textContent = "❄️"
       } else {
-        quickBtn.title = "Thời tiết: Đang tắt - Bấm để bật Mưa kính"
+        quickBtn.title = "Thời tiết: Đang tắt - Bấm để bật Mưa 3D"
         if (quickIcon) quickIcon.textContent = "☁️"
       }
     }
@@ -440,11 +618,14 @@ class CyberWeatherEngine {
     this.stopChristmasSound()
     this.initRainAudio()
     if (this.rainAudio && this.rainAudio.paused) {
-      this.rainAudio.play().then(() => {
-        this.isSoundRunning = true
-      }).catch((e) => {
-        console.log("[Weather] Rain audio waiting for gesture unlock:", e)
-      })
+      this.rainAudio
+        .play()
+        .then(() => {
+          this.isSoundRunning = true
+        })
+        .catch((e) => {
+          console.log("[Weather] Rain audio waiting for gesture unlock:", e)
+        })
     }
   }
 
@@ -459,11 +640,14 @@ class CyberWeatherEngine {
     this.stopRainSound()
     this.initChristmasAudio()
     if (this.christmasAudio && this.christmasAudio.paused) {
-      this.christmasAudio.play().then(() => {
-        this.isSoundRunning = true
-      }).catch((e) => {
-        console.log("[Weather] Christmas audio waiting for gesture unlock:", e)
-      })
+      this.christmasAudio
+        .play()
+        .then(() => {
+          this.isSoundRunning = true
+        })
+        .catch((e) => {
+          console.log("[Weather] Christmas audio waiting for gesture unlock:", e)
+        })
     }
   }
 
@@ -488,7 +672,7 @@ class CyberWeatherEngine {
   }
 
   scheduleNextLightning() {
-    const delay = 18000 + Math.random() * 22000
+    const delay = 18000 + Math.random() * 24000
     this.nextLightningTime = Date.now() + delay
   }
 
@@ -550,34 +734,82 @@ class CyberWeatherEngine {
     this.scheduleNextLightning()
   }
 
-  // High-Performance Delta-Time Loop with Zero Garbage-Collection Allocations & Frame Throttling
+  private renderRainLayer(
+    ctx: CanvasRenderingContext2D,
+    pool: RainStreak[],
+    wind: number,
+    dt: number,
+    lineWidth: number,
+    strokeStyle: string,
+    canSplash: boolean
+  ) {
+    const w = this.width
+    const h = this.height
+    const invW = w > 0 ? 1 / w : 0
+    const scrollShift = this.scrollVelocity
+    const ptr = this.pointerOffset
+
+    ctx.lineWidth = lineWidth
+    ctx.strokeStyle = strokeStyle
+    ctx.beginPath()
+
+    for (let i = 0; i < pool.length; i++) {
+      const s = pool[i]
+      // 3D perspective fan + pointer parallax + wind
+      const perspectiveTilt = (s.x * invW - 0.5) * 1.4 * s.z
+      const dx = (wind * s.z + s.vxOffset + perspectiveTilt + ptr * s.z) * (s.len * 0.075)
+      const dy = s.len
+
+      ctx.moveTo(s.x, s.y)
+      ctx.lineTo(s.x + dx, s.y + dy)
+
+      s.x += (wind * s.z + s.vxOffset + ptr * 0.6 * s.z) * dt
+      s.y += s.speed * dt - scrollShift * 0.35 * s.z
+
+      const floorY = canSplash ? h - (1 - s.z) * 85 : h + 10
+      if (s.y > floorY) {
+        if (canSplash && Math.random() < (this.isMobile ? 0.25 : 0.4)) {
+          this.spawnSplash(s.x, floorY, s.z)
+        }
+        s.y = -s.len - Math.random() * 30
+        s.x = Math.random() * (w + 180) - 90
+      } else if (s.y < -s.len - 60) {
+        s.y = floorY - 5
+        s.x = Math.random() * (w + 180) - 90
+      }
+      if (s.x < -100) s.x = w + 80
+      else if (s.x > w + 100) s.x = -80
+    }
+    ctx.stroke()
+  }
+
+  // Leak-Proof Single-rAF Loop with Adaptive Frame Budget & Zero GC Allocations
   loop = (timestamp: number) => {
-    if (this.weatherMode === "off" || !this.isTabVisible) {
-      this.animFrameId = null
+    this.animFrameId = null
+    if (!this.shouldRunLoop()) {
       this.lastTime = 0
       return
     }
 
-    this.animFrameId = requestAnimationFrame(this.loop)
-
-    // Cap rendering frame rate to ~42 FPS (saves massive GPU memory fill rate on 120/144Hz displays)
+    const targetInterval = this.isScrolling ? 36 : this.adaptiveInterval
     const deltaSinceRender = timestamp - this.lastRenderTime
-    if (deltaSinceRender < this.TARGET_FPS_INTERVAL) {
+    if (deltaSinceRender < targetInterval) {
+      this.animFrameId = requestAnimationFrame(this.loop)
       return
     }
-    this.lastRenderTime = timestamp
 
-    // Pause heavy canvas re-renders during active user scrolling for 100% butter-smooth document scrolling
-    if (this.isScrolling) {
-      return
-    }
+    const frameStart = performance.now()
+    this.lastRenderTime = timestamp
 
     if (!this.lastTime) this.lastTime = timestamp
     const elapsed = timestamp - this.lastTime
     this.lastTime = timestamp
-    const dt = Math.min(Math.max(elapsed / 16.67, 0.5), 2.2)
+    const dt = Math.min(Math.max(elapsed / 16.67, 0.5), 2.4)
 
     this.frameCounter++
+    this.pointerOffset += (this.pointerOffsetTarget - this.pointerOffset) * 0.08
+    this.scrollVelocity *= 0.82
+    if (Math.abs(this.scrollVelocity) < 0.05) this.scrollVelocity = 0
 
     const ctx = this.ctx
     if (ctx && this.canvas) {
@@ -589,26 +821,26 @@ class CyberWeatherEngine {
         }
 
         // ==========================================
-        // 1. RENDER LIGHTNING BOLT (Dual-Pass, Zero Blur)
+        // 1. WARM AMBER-WHITE LIGHTNING BOLT (Dual-Pass, Zero Blur)
         // ==========================================
         if (this.activeLightning) {
-          const elapsed = Date.now() - this.activeLightning.startTime
-          if (elapsed > this.activeLightning.duration) {
+          const lElapsed = Date.now() - this.activeLightning.startTime
+          if (lElapsed > this.activeLightning.duration) {
             this.activeLightning = null
           } else {
             let alpha = 1.0
-            if (elapsed < 40) alpha = 1.0
-            else if (elapsed < 80) alpha = 0.25
-            else if (elapsed < 140) alpha = 0.85
-            else alpha = Math.max(0, 0.85 * (1 - (elapsed - 140) / 80))
+            if (lElapsed < 40) alpha = 1.0
+            else if (lElapsed < 80) alpha = 0.25
+            else if (lElapsed < 140) alpha = 0.85
+            else alpha = Math.max(0, 0.85 * (1 - (lElapsed - 140) / 80))
 
             if (alpha > 0.02) {
-              ctx.fillStyle = `rgba(56, 189, 248, ${alpha * 0.06})`
+              ctx.fillStyle = `rgba(251, 191, 36, ${alpha * 0.045})`
               ctx.fillRect(0, 0, this.width, this.height)
 
               ctx.lineCap = "round"
               ctx.lineJoin = "round"
-              ctx.strokeStyle = `rgba(56, 189, 248, ${alpha * 0.5})`
+              ctx.strokeStyle = `rgba(253, 211, 77, ${alpha * 0.48})`
               ctx.lineWidth = 3.0
               ctx.beginPath()
               for (let i = 0; i < this.activeLightning.segments.length; i++) {
@@ -618,7 +850,7 @@ class CyberWeatherEngine {
               }
               ctx.stroke()
 
-              ctx.strokeStyle = `rgba(255, 255, 255, ${alpha * 0.95})`
+              ctx.strokeStyle = `rgba(255, 251, 235, ${alpha * 0.92})`
               ctx.lineWidth = 1.0
               ctx.stroke()
             }
@@ -626,34 +858,104 @@ class CyberWeatherEngine {
         }
 
         // ==========================================
-        // 2. RENDER FINE FALLING RAIN (Single 1-Pass Batch)
+        // 2. 3D MULTI-PLANE PARALLAX RAIN (3 Batched Stroke Calls)
         // ==========================================
-        const windAngle = -1.5
-        ctx.lineWidth = 0.75
-        ctx.strokeStyle = "rgba(186, 230, 253, 0.35)"
-        ctx.beginPath()
+        const wind = -2.2 + Math.sin(timestamp * 0.00035) * 0.85
+        const isDark = this.isDark
 
-        for (let i = 0; i < this.streaks.length; i++) {
-          const s = this.streaks[i]
-          ctx.moveTo(s.x, s.y)
-          ctx.lineTo(s.x + windAngle * (s.l / 10), s.y + s.l)
+        // Far Depth Plane
+        this.renderRainLayer(
+          ctx,
+          this.farStreaks,
+          wind,
+          dt,
+          0.65,
+          isDark ? "rgba(203, 213, 225, 0.16)" : "rgba(120, 113, 108, 0.16)",
+          false
+        )
 
-          s.x += windAngle * dt
-          s.y += s.speed * dt
+        // Mid Depth Plane
+        this.renderRainLayer(
+          ctx,
+          this.midStreaks,
+          wind,
+          dt,
+          1.05,
+          isDark ? "rgba(226, 232, 240, 0.28)" : "rgba(100, 116, 139, 0.24)",
+          true
+        )
 
-          if (s.y > this.height) {
-            s.y = -s.l
-            s.x = Math.random() * (this.width + 100) - 50
+        // Near Depth Plane (Amber-Gold Rim Specular Highlight)
+        this.renderRainLayer(
+          ctx,
+          this.nearStreaks,
+          wind,
+          dt,
+          1.55,
+          isDark ? "rgba(253, 224, 155, 0.42)" : "rgba(180, 83, 9, 0.26)",
+          true
+        )
+
+        // ==========================================
+        // 3. 3D FORESHORTENED SURFACE SPLASH RINGS & MICRO-DROPLETS
+        // ==========================================
+        let hasActiveSplash = false
+        for (let i = 0; i < this.splashes.length; i++) {
+          if (this.splashes[i].active) {
+            hasActiveSplash = true
+            break
           }
         }
-        ctx.stroke()
+        if (hasActiveSplash) {
+          ctx.lineWidth = 0.85
+          ctx.strokeStyle = isDark ? "rgba(253, 224, 155, 0.34)" : "rgba(180, 83, 9, 0.26)"
+          ctx.beginPath()
+          for (let i = 0; i < this.splashes.length; i++) {
+            const sp = this.splashes[i]
+            if (!sp.active) continue
+            sp.life += dt
+            if (sp.life >= sp.maxLife) {
+              sp.active = false
+              continue
+            }
+            const t = sp.life / sp.maxLife
+            const rx = Math.max(1.2, sp.maxRx * (0.25 + t * 0.85))
+            const ry = rx * 0.28
+            ctx.moveTo(sp.x + rx, sp.y)
+            ctx.ellipse(sp.x, sp.y, rx, ry, 0, 0, Math.PI * 2)
+          }
+          ctx.stroke()
+
+          // Micro-splash crown beads
+          ctx.fillStyle = isDark ? "rgba(255, 251, 235, 0.45)" : "rgba(180, 83, 9, 0.32)"
+          ctx.beginPath()
+          for (let i = 0; i < this.splashes.length; i++) {
+            const sp = this.splashes[i]
+            if (!sp.active) continue
+            const t = sp.life / sp.maxLife
+            if (t > 0.72) continue
+            const grav = 0.22 * sp.life * sp.life
+            const p1x = sp.x + sp.p1vx * sp.life
+            const p1y = sp.y + sp.p1vy * sp.life + grav
+            const p2x = sp.x + sp.p2vx * sp.life
+            const p2y = sp.y + sp.p2vy * sp.life + grav
+            const pr = 0.9 * sp.z * (1 - t)
+            if (pr > 0.2) {
+              ctx.moveTo(p1x + pr, p1y)
+              ctx.arc(p1x, p1y, pr, 0, Math.PI * 2)
+              ctx.moveTo(p2x + pr, p2y)
+              ctx.arc(p2x, p2y, pr, 0, Math.PI * 2)
+            }
+          }
+          ctx.fill()
+        }
 
         // ==========================================
-        // 3. RENDER GLASS WATER DROPLETS & WET TRAILS (Zero Allocation)
+        // 4. 3D GLASS CONDENSATION DROPLETS & WET TRAILS (Zero Allocation)
         // ==========================================
         // Pass A: Wet Trails
-        ctx.lineWidth = 0.55
-        ctx.strokeStyle = "rgba(186, 230, 253, 0.16)"
+        ctx.lineWidth = 0.65
+        ctx.strokeStyle = isDark ? "rgba(253, 230, 178, 0.16)" : "rgba(120, 113, 108, 0.16)"
         ctx.beginPath()
         for (let d = 0; d < this.glassDrops.length; d++) {
           const drop = this.glassDrops[d]
@@ -664,12 +966,11 @@ class CyberWeatherEngine {
         }
         ctx.stroke()
 
-        // Pass B: Droplet Bodies (Meniscus)
-        ctx.fillStyle = "rgba(186, 230, 253, 0.26)"
+        // Pass B: Subtle Dark Bottom Volume Crescent (3D Bead Depth)
+        ctx.fillStyle = isDark ? "rgba(0, 0, 0, 0.42)" : "rgba(68, 64, 60, 0.18)"
         ctx.beginPath()
         for (let d = 0; d < this.glassDrops.length; d++) {
           const drop = this.glassDrops[d]
-
           if (!drop.isDripping) {
             drop.dripDelay -= dt
             if (drop.dripDelay <= 0) {
@@ -682,48 +983,55 @@ class CyberWeatherEngine {
             drop.wigglePhase += drop.wiggleSpeed * dt
           }
 
-          ctx.moveTo(drop.x + drop.r, drop.y)
-          ctx.arc(drop.x, drop.y, drop.r, 0, Math.PI * 2)
-
           if (drop.y > this.height + 15) {
             drop.y = Math.random() * (this.height * 0.35)
             drop.startY = drop.y
             drop.x = Math.random() * this.width
             drop.isDripping = false
-            drop.dripDelay = Math.floor(90 + Math.random() * 260)
+            drop.dripDelay = Math.floor(90 + Math.random() * 240)
           }
+
+          ctx.moveTo(drop.x + drop.r * 1.05, drop.y + drop.r * 0.32)
+          ctx.arc(drop.x, drop.y + drop.r * 0.32, drop.r * 1.05, 0, Math.PI * 2)
         }
         ctx.fill()
 
-        // Pass C: Specular Highlights (Top-left Glint)
-        ctx.fillStyle = "rgba(255, 255, 255, 0.75)"
+        // Pass C: Droplet Meniscus Body
+        ctx.fillStyle = isDark ? "rgba(254, 243, 199, 0.24)" : "rgba(148, 163, 184, 0.28)"
         ctx.beginPath()
         for (let d = 0; d < this.glassDrops.length; d++) {
           const drop = this.glassDrops[d]
-          const hr = Math.max(0.32, drop.r * 0.28)
-          ctx.moveTo(drop.x - drop.r * 0.3 + hr, drop.y - drop.r * 0.3)
-          ctx.arc(drop.x - drop.r * 0.3, drop.y - drop.r * 0.3, hr, 0, Math.PI * 2)
+          ctx.moveTo(drop.x + drop.r, drop.y)
+          ctx.arc(drop.x, drop.y, drop.r, 0, Math.PI * 2)
         }
         ctx.fill()
 
+        // Pass D: Specular Highlights (Top-left Glint)
+        ctx.fillStyle = isDark ? "rgba(255, 251, 235, 0.8)" : "rgba(255, 255, 255, 0.85)"
+        ctx.beginPath()
+        for (let d = 0; d < this.glassDrops.length; d++) {
+          const drop = this.glassDrops[d]
+          const hr = Math.max(0.35, drop.r * 0.3)
+          ctx.moveTo(drop.x - drop.r * 0.28 + hr, drop.y - drop.r * 0.28)
+          ctx.arc(drop.x - drop.r * 0.28, drop.y - drop.r * 0.28, hr, 0, Math.PI * 2)
+        }
+        ctx.fill()
       } else if (this.weatherMode === "snow") {
         // ==========================================
-        // 4. RENDER REALISTIC FALLING SNOW (Zero Heap Alloc)
+        // 5. RENDER REALISTIC FALLING SNOW (Zero Heap Alloc)
         // ==========================================
-        // Pass A: Soft Flake Outer Glow
-        ctx.fillStyle = "rgba(224, 242, 254, 0.22)"
+        ctx.fillStyle = this.isDark ? "rgba(254, 243, 199, 0.2)" : "rgba(148, 163, 184, 0.22)"
         ctx.beginPath()
         for (let i = 0; i < this.snowflakes.length; i++) {
           const f = this.snowflakes[i]
           if (f.r > 2.0) {
-            ctx.moveTo(f.x + f.r * 1.9, f.y)
-            ctx.arc(f.x, f.y, f.r * 1.9, 0, Math.PI * 2)
+            ctx.moveTo(f.x + f.r * 1.85, f.y)
+            ctx.arc(f.x, f.y, f.r * 1.85, 0, Math.PI * 2)
           }
         }
         ctx.fill()
 
-        // Pass B: Crisp White Snowflakes Body
-        ctx.fillStyle = "rgba(255, 255, 255, 0.88)"
+        ctx.fillStyle = this.isDark ? "rgba(255, 255, 255, 0.88)" : "rgba(100, 116, 139, 0.72)"
         ctx.beginPath()
         for (let i = 0; i < this.snowflakes.length; i++) {
           const f = this.snowflakes[i]
@@ -745,7 +1053,21 @@ class CyberWeatherEngine {
       }
     }
 
-    this.animFrameId = requestAnimationFrame(this.loop)
+    // Adaptive frame-budget throttling if device takes > 6ms to render canvas
+    const renderCost = performance.now() - frameStart
+    if (renderCost > 6) {
+      this.slowFramesCount++
+      if (this.slowFramesCount >= 3) {
+        this.adaptiveInterval = Math.min(34, this.adaptiveInterval + 4)
+        this.slowFramesCount = 0
+      }
+    } else {
+      this.slowFramesCount = 0
+    }
+
+    if (this.shouldRunLoop()) {
+      this.animFrameId = requestAnimationFrame(this.loop)
+    }
   }
 }
 
@@ -834,13 +1156,8 @@ class SoundwaveEngine {
     const segments = 60
     const step = w / segments
 
-    // 1. Primary glowing undulating wave line (Uốn lượn chính - Cyber Neon Green #00ff66)
+    // 1. Primary glowing undulating wave line (Cyber Amber-Gold #f5b82e, zero shadowBlur overhead)
     ctx.beginPath()
-    ctx.lineWidth = 2.2
-    ctx.strokeStyle = "#00ff66"
-    ctx.shadowColor = "#00ff66"
-    ctx.shadowBlur = 8
-
     for (let i = 0; i <= segments; i++) {
       const x = i * step
       const taper = Math.sin((i / segments) * Math.PI)
@@ -852,13 +1169,18 @@ class SoundwaveEngine {
       if (i === 0) ctx.moveTo(x, y)
       else ctx.lineTo(x, y)
     }
+    ctx.lineWidth = 4.5
+    ctx.strokeStyle = "rgba(245, 184, 46, 0.22)"
     ctx.stroke()
 
-    // 2. Secondary translucent harmonic wave line (Uốn lượn phụ mềm mại)
+    ctx.lineWidth = 2.0
+    ctx.strokeStyle = "#f5b82e"
+    ctx.stroke()
+
+    // 2. Secondary translucent harmonic wave line (Warm Gold/Copper)
     ctx.beginPath()
     ctx.lineWidth = 1.2
-    ctx.strokeStyle = "rgba(0, 255, 102, 0.4)"
-    ctx.shadowBlur = 0
+    ctx.strokeStyle = "rgba(251, 191, 36, 0.38)"
 
     for (let i = 0; i <= segments; i++) {
       const x = i * step
@@ -1199,8 +1521,8 @@ function ensurePlayerDom() {
         <div class="snowman-tooltip">Merry Christmas! 🎄✨</div>
         <svg class="snowman-svg" viewBox="0 0 120 140" width="86" height="100" fill="none" xmlns="http://www.w3.org/2000/svg">
           <!-- Ground Snow Drift -->
-          <ellipse cx="60" cy="133" rx="46" ry="7" fill="rgba(255, 255, 255, 0.55)" filter="drop-shadow(0 0 8px rgba(56, 189, 248, 0.6))" />
-          <ellipse cx="60" cy="131" rx="36" ry="5" fill="#e0f2fe" />
+          <ellipse cx="60" cy="133" rx="46" ry="7" fill="rgba(255, 255, 255, 0.55)" />
+          <ellipse cx="60" cy="131" rx="36" ry="5" fill="#fef3c7" />
 
           <!-- Left Twig Arm (Waving hello) -->
           <g class="snowman-arm-left">
@@ -1213,14 +1535,14 @@ function ensurePlayerDom() {
           </g>
 
           <!-- Snowman Bottom Ball -->
-          <circle cx="60" cy="104" r="28" fill="url(#snowGrad)" stroke="rgba(56, 189, 248, 0.45)" stroke-width="1.5" />
-          <!-- Cyber Core Neon Buttons -->
-          <circle cx="60" cy="95" r="2.8" fill="#00ff66" filter="drop-shadow(0 0 4px #00ff66)" />
-          <circle cx="60" cy="106" r="2.8" fill="#38bdf8" filter="drop-shadow(0 0 4px #38bdf8)" />
-          <circle cx="60" cy="117" r="2.8" fill="#00ff66" filter="drop-shadow(0 0 4px #00ff66)" />
+          <circle cx="60" cy="104" r="28" fill="url(#snowGrad)" stroke="rgba(245, 184, 46, 0.45)" stroke-width="1.5" />
+          <!-- Cyber Core Gold Buttons -->
+          <circle cx="60" cy="95" r="2.8" fill="#f5b82e" />
+          <circle cx="60" cy="106" r="2.8" fill="#fb923c" />
+          <circle cx="60" cy="117" r="2.8" fill="#f5b82e" />
 
           <!-- Snowman Head Ball -->
-          <circle cx="60" cy="62" r="20" fill="url(#snowGrad)" stroke="rgba(56, 189, 248, 0.45)" stroke-width="1.5" />
+          <circle cx="60" cy="62" r="20" fill="url(#snowGrad)" stroke="rgba(245, 184, 46, 0.45)" stroke-width="1.5" />
 
           <!-- Blushing Cheeks -->
           <ellipse cx="48" cy="68" rx="3" ry="2" fill="rgba(244, 63, 94, 0.4)" />
@@ -1235,7 +1557,7 @@ function ensurePlayerDom() {
           </g>
 
           <!-- Glowing Carrot Nose -->
-          <polygon points="60,63 59,67 43,67" fill="#f97316" stroke="#ea580c" stroke-width="0.8" filter="drop-shadow(0 0 4px rgba(249, 115, 22, 0.7))" />
+          <polygon points="60,63 59,67 43,67" fill="#f97316" stroke="#ea580c" stroke-width="0.8" />
 
           <!-- Friendly Smile -->
           <circle cx="53" cy="72" r="1.2" fill="#334155" />
@@ -1260,16 +1582,16 @@ function ensurePlayerDom() {
             <path d="M46 44 L49 18 C49 16 52 14 60 14 C68 14 71 16 71 18 L74 44 Z" fill="#1e293b" stroke="#0f172a" stroke-width="1" />
             <!-- Festive Hat Ribbon -->
             <path d="M48 42 L48.5 36 C54 38 66 38 71.5 36 L72 42 Z" fill="#ef4444" />
-            <!-- Cyber Neon Holly -->
-            <circle cx="68" cy="37" r="2.2" fill="#00ff66" filter="drop-shadow(0 0 3px #00ff66)" />
-            <circle cx="71" cy="35" r="1.8" fill="#f43f5e" filter="drop-shadow(0 0 3px #f43f5e)" />
+            <!-- Cyber Gold Holly -->
+            <circle cx="68" cy="37" r="2.2" fill="#fbbf24" />
+            <circle cx="71" cy="35" r="1.8" fill="#f43f5e" />
           </g>
 
           <defs>
             <linearGradient id="snowGrad" x1="0%" y1="0%" x2="100%" y2="100%">
               <stop offset="0%" stop-color="#ffffff" />
-              <stop offset="70%" stop-color="#f0f9ff" />
-              <stop offset="100%" stop-color="#bae6fd" />
+              <stop offset="70%" stop-color="#fefce8" />
+              <stop offset="100%" stop-color="#fde68a" />
             </linearGradient>
           </defs>
         </svg>
@@ -1278,8 +1600,8 @@ function ensurePlayerDom() {
       <!-- Autoplay Unlock Prompt Banner (Cyber HUD) -->
       <div class="bgm-autoplay-prompt" id="bgm-autoplay-prompt" style="display: none;" title="Bấm vào để mở âm thanh ngay">
         <span class="prompt-pulse-dot"></span>
-        <span class="prompt-text">🎵 CHẠM BẤT KỲ ĐÂU ĐỂ BẬT NHẠC NỀN & THỜI TIẾT 🌧️❄️</span>
-        <button class="prompt-btn" id="bgm-prompt-btn">BẬT NGAY ▶</button>
+        <span class="prompt-text">🎵 Chạm để bật nhạc nền &amp; mưa</span>
+        <button class="prompt-btn" id="bgm-prompt-btn">BẬT ▶</button>
       </div>
 
       <!-- Floating Vinyl Record Widget -->
@@ -1512,6 +1834,7 @@ function bindPlayerEvents() {
     if (modalBackdrop) {
       modalBackdrop.style.display = "flex"
       document.body.classList.add("bgm-modal-open")
+      window.__cyber_weather?.setOverlayPaused(true)
       window.__soundwave_engine?.resize()
       window.__soundwave_engine?.start()
     }
@@ -1522,6 +1845,9 @@ function bindPlayerEvents() {
       modalBackdrop.style.display = "none"
       document.body.classList.remove("bgm-modal-open")
       window.__soundwave_engine?.stop()
+      if (!document.body.classList.contains("global-graph-open")) {
+        window.__cyber_weather?.setOverlayPaused(false)
+      }
     }
   }
 
@@ -1662,11 +1988,11 @@ function updatePlayVisuals(isPlaying: boolean) {
     widget?.classList.add("is-playing")
     disc1?.classList.add("is-spinning")
     disc2?.classList.add("is-spinning")
-    tonearm1?.classList.add("is-active")
-    tonearm2?.classList.add("is-active")
-    notes?.classList.add("is-active")
-    pillEq?.classList.add("is-playing")
-    spotEq?.classList.add("is-playing")
+    tonearm1?.classList.add("is-active", "is-playing")
+    tonearm2?.classList.add("is-active", "is-playing")
+    notes?.classList.add("is-active", "is-playing")
+    pillEq?.classList.add("is-playing", "is-active")
+    spotEq?.classList.add("is-playing", "is-active")
     quickPlay?.classList.add("is-playing")
     btnPlay?.classList.add("is-playing")
 
@@ -1680,11 +2006,11 @@ function updatePlayVisuals(isPlaying: boolean) {
     widget?.classList.remove("is-playing")
     disc1?.classList.remove("is-spinning")
     disc2?.classList.remove("is-spinning")
-    tonearm1?.classList.remove("is-active")
-    tonearm2?.classList.remove("is-active")
-    notes?.classList.remove("is-active")
-    pillEq?.classList.remove("is-playing")
-    spotEq?.classList.remove("is-playing")
+    tonearm1?.classList.remove("is-active", "is-playing")
+    tonearm2?.classList.remove("is-active", "is-playing")
+    notes?.classList.remove("is-active", "is-playing")
+    pillEq?.classList.remove("is-playing", "is-active")
+    spotEq?.classList.remove("is-playing", "is-active")
     quickPlay?.classList.remove("is-playing")
     btnPlay?.classList.remove("is-playing")
 
@@ -1843,14 +2169,52 @@ function initExplorerWheelHandler() {
   }
 }
 
-// Auto-close mobile explorer drawer when clicking backdrop or clicking an article link
+// Auto-close mobile explorer drawer when clicking backdrop, close btn, Escape, or article link
 function initMobileExplorerDrawer() {
-  if (window.innerWidth <= 800) {
-    const explorer = document.querySelector(".explorer")
-    if (explorer && !explorer.classList.contains("collapsed")) {
-      explorer.classList.add("collapsed")
-      explorer.setAttribute("aria-expanded", "false")
+  const closeAllMobileDrawers = () => {
+    document.querySelectorAll(".explorer").forEach((exp) => {
+      exp.classList.add("collapsed")
+      exp.setAttribute("aria-expanded", "false")
+    })
+    document.documentElement.classList.remove("mobile-no-scroll")
+    document.body.classList.remove("mobile-drawer-open")
+    document.getElementById("quartz-body")?.classList.remove("lock-scroll")
+  }
+
+  document.querySelectorAll(".explorer").forEach((explorer) => {
+    const content = explorer.querySelector(".explorer-content")
+    if (content && !content.querySelector(".mobile-drawer-header")) {
+      const header = document.createElement("div")
+      header.className = "mobile-drawer-header"
+      header.innerHTML = `
+        <span class="mobile-drawer-title">📁 MỤC LỤC BÀI VIẾT</span>
+        <button type="button" class="mobile-drawer-close" aria-label="Đóng mục lục">✕</button>
+      `
+      header.querySelector(".mobile-drawer-close")?.addEventListener("click", (e) => {
+        e.stopPropagation()
+        closeAllMobileDrawers()
+      })
+      content.prepend(header)
     }
+
+    if (!(explorer as any).__drawer_obs_bound) {
+      ;(explorer as any).__drawer_obs_bound = true
+      const obs = new MutationObserver(() => {
+        if (window.innerWidth > 800) {
+          document.body.classList.remove("mobile-drawer-open")
+          return
+        }
+        const isOpen =
+          !explorer.classList.contains("collapsed") &&
+          explorer.getAttribute("aria-expanded") === "true"
+        document.body.classList.toggle("mobile-drawer-open", isOpen)
+      })
+      obs.observe(explorer, { attributes: true, attributeFilter: ["class", "aria-expanded"] })
+    }
+  })
+
+  if (window.innerWidth <= 800) {
+    closeAllMobileDrawers()
   }
 
   if (!(window as any).__mobile_drawer_bound) {
@@ -1870,12 +2234,83 @@ function initMobileExplorerDrawer() {
       const clickedOutside = content && !content.contains(target) && (!toggle || !toggle.contains(target))
 
       if (clickedLink || clickedOutside) {
-        openExplorer.classList.add("collapsed")
-        openExplorer.setAttribute("aria-expanded", "false")
-        document.documentElement.classList.remove("mobile-no-scroll")
+        closeAllMobileDrawers()
+      }
+    })
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && window.innerWidth <= 800) {
+        closeAllMobileDrawers()
       }
     })
   }
+}
+
+// Homepage Graph Performance & Fullscreen Modal Stacking Fix (Fixes Image 2 Bug)
+function optimizeHomeGraphAndModal() {
+  // 1. Remove hidden duplicate mini-graph on homepage so PixiJS only mounts once
+  if (document.body.dataset.slug === "index") {
+    document.querySelectorAll(".sidebar.right .graph > .graph-outer").forEach((el) => el.remove())
+  }
+
+  // 2. Sync fullscreen graph modal z-index & add explicit close button
+  const globalOuters = document.querySelectorAll<HTMLElement>(".global-graph-outer")
+  globalOuters.forEach((outer) => {
+    if (!outer.querySelector(".global-graph-close-btn")) {
+      const closeBtn = document.createElement("button")
+      closeBtn.type = "button"
+      closeBtn.className = "global-graph-close-btn"
+      closeBtn.setAttribute("aria-label", "Đóng đồ thị toàn màn hình")
+      closeBtn.textContent = "✕ ĐÓNG"
+      outer.appendChild(closeBtn)
+    }
+
+    if ((outer as any).__modal_obs_bound) return
+    ;(outer as any).__modal_obs_bound = true
+
+    const syncModalState = () => {
+      const isActive = outer.classList.contains("active")
+      const sidebar = outer.closest(".sidebar") as HTMLElement | null
+      if (isActive) {
+        if (sidebar) sidebar.style.zIndex = "10010"
+        document.body.classList.add("global-graph-open")
+        window.__cyber_weather?.setOverlayPaused(true)
+      } else {
+        if (sidebar) sidebar.style.zIndex = ""
+        document.body.classList.remove("global-graph-open")
+        if (!document.body.classList.contains("bgm-modal-open")) {
+          window.__cyber_weather?.setOverlayPaused(false)
+        }
+      }
+    }
+
+    const observer = new MutationObserver(syncModalState)
+    observer.observe(outer, { attributes: true, attributeFilter: ["class"] })
+    syncModalState()
+    if (typeof window.addCleanup === "function") {
+      window.addCleanup(() => {
+        observer.disconnect()
+        document.body.classList.remove("global-graph-open")
+      })
+    }
+  })
+
+  // 3. Mobile touch-scroll guard on embedded home graph canvas
+  document.querySelectorAll<HTMLElement>(".home-graph-canvas-wrapper").forEach((wrapper) => {
+    wrapper.classList.remove("is-interactive")
+    if (window.innerWidth <= 800 && !wrapper.querySelector(".graph-mobile-guard")) {
+      const guard = document.createElement("button")
+      guard.type = "button"
+      guard.className = "graph-mobile-guard"
+      guard.innerHTML = "<span>👆 Chạm để tương tác đồ thị</span>"
+      guard.addEventListener("click", (e) => {
+        e.stopPropagation()
+        wrapper.classList.add("is-interactive")
+        guard.remove()
+      })
+      wrapper.appendChild(guard)
+    }
+  })
 }
 
 // 6. Robust Lifecycle hook: runs once for singleton setup, preserves continuity on SPA transitions
@@ -1899,6 +2334,7 @@ function onNav() {
 
   initExplorerWheelHandler()
   initMobileExplorerDrawer()
+  optimizeHomeGraphAndModal()
 }
 
 document.addEventListener("nav", onNav)
