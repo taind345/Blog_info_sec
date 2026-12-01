@@ -51,12 +51,18 @@ export function pageResources(
   }
 
   const extracted = ctx?.extractedInlineResources
-  const resolvedCss: CSSResource[] = staticResources.css.map((resource) => {
-    if (!(resource.inline ?? false) || !extracted) return resource
-    const filename = extracted.get(resource.content)
-    if (!filename) return resource
-    return { content: joinSegments(baseDir, filename) }
-  })
+  const resolvedCss: CSSResource[] = []
+  for (const resource of staticResources.css) {
+    if ((resource.inline ?? false) && extracted) {
+      const filename = extracted.get(resource.content)
+      if (filename === "__MERGED__") continue
+      if (filename) {
+        resolvedCss.push({ content: joinSegments(baseDir, filename) })
+        continue
+      }
+    }
+    resolvedCss.push(resource)
+  }
 
   const resolvedJs: JSResource[] = staticResources.js.map((resource) => {
     if (resource.contentType !== "inline" || !extracted) return resource
@@ -71,8 +77,9 @@ export function pageResources(
     }
   })
 
+  const metaIndexPath = joinSegments(baseDir, "static/metaIndex.json")
   const contentIndexPath = joinSegments(baseDir, "static/contentIndex.json")
-  const contentIndexScript = `const fetchData = fetch("${contentIndexPath}").then(data => data.json())`
+  const contentIndexScript = `const fetchData = fetch("${metaIndexPath}").then(r => r.ok ? r.json() : fetch("${contentIndexPath}").then(d => d.json())); window.__fetchFullContentIndex = () => (window.__fullContentIndexPromise || (window.__fullContentIndexPromise = fetch("${contentIndexPath}").then(d => d.json())));`
 
   const resources: StaticResources = {
     css: [

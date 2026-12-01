@@ -31,6 +31,130 @@ function hashContent(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex").slice(0, 8)
 }
 
+function replaceOnce(src: string, target: string, replacement: string, label: string): string {
+  if (!src.includes(target)) {
+    console.warn(`[PerfOpt] Target not found for ${label}; keeping original segment.`)
+    return src
+  }
+  return src.replace(target, replacement)
+}
+
+function optimizeSearchScript(script: string): string {
+  if (
+    !script.includes("async function bi(){return await fetchData}") ||
+    !script.includes("async function Mn(){Ai(),await Ti(),await wi(),Li()}")
+  ) {
+    return script
+  }
+  let out = script
+  out = replaceOnce(
+    out,
+    "async function bi(){return await fetchData}",
+    "async function bi(){return await (window.__fetchFullContentIndex?window.__fetchFullContentIndex():fetchData)}",
+    "search:bi",
+  )
+  out = replaceOnce(
+    out,
+    "var Rt=!1;async function Ti(){Rt||(Z=await bi(),await ki(),Rt=!0)}",
+    "var Rt=!1,_tp=null;async function Ti(){if(Rt)return;_tp||(_tp=(async()=>{Z=await bi(),await ki(),Rt=!0})());await _tp}",
+    "search:Ti",
+  )
+  out = replaceOnce(
+    out,
+    "async function Mn(){Ai(),await Ti(),await wi(),Li()}",
+    "async function Mn(){Ai(),await wi(),Li()}",
+    "search:Mn",
+  )
+  out = replaceOnce(out, "W=_=>{je=_,", "W=_=>{Ti(),je=_,", "search:open")
+  out = replaceOnce(
+    out,
+    "nt=async _=>{let E=_.target.value;",
+    "nt=async _=>{await Ti();let E=_.target.value;",
+    "search:input",
+  )
+  return out
+}
+
+function optimizeGraphScript(script: string): string {
+  if (
+    !script.includes("resolution:window.devicePixelRatio*4") ||
+    !script.includes("requestAnimationFrame(ce)")
+  ) {
+    return script
+  }
+  let out = script
+  out = out.replaceAll(
+    "resolution:window.devicePixelRatio*4",
+    "resolution:Math.min(window.devicePixelRatio||1,1.75)",
+  )
+  out = replaceOnce(
+    out,
+    'await Z.init({width:R,height:O,antialias:!0,backgroundAlpha:0,resolution:window.devicePixelRatio||1,autoDensity:!0,eventMode:"static"}),d.appendChild(Z.canvas);',
+    'await Z.init({width:R,height:O,antialias:window.innerWidth>800,backgroundAlpha:0,resolution:Math.min(window.devicePixelRatio||1,1.5),autoDensity:!0,powerPreference:"low-power",autoStart:!1,sharedTicker:!1,eventMode:"static"});if(Z.ticker){Z.ticker.autoStart=!1;Z.ticker.stop()}if(o.Ticker&&o.Ticker.shared){o.Ticker.shared.autoStart=!1;o.Ticker.shared.stop()}if(o.Ticker&&o.Ticker.system){o.Ticker.system.autoStart=!1;o.Ticker.system.stop()}d.appendChild(Z.canvas);',
+    "graph:Z.init",
+  )
+  out = replaceOnce(
+    out,
+    "var au=a.forceSimulation(nu)",
+    'var _deg=new Map;for(var _k=0;_k<H.length;_k++){var _s=typeof H[_k].source==="object"?H[_k].source.id:H[_k].source,_t=typeof H[_k].target==="object"?H[_k].target.id:H[_k].target;_deg.set(_s,(_deg.get(_s)||0)+1);_deg.set(_t,(_deg.get(_t)||0)+1);}var au=a.forceSimulation(nu)',
+    "graph:degreeMap",
+  )
+  out = replaceOnce(
+    out,
+    "var au=a.forceSimulation(nu)",
+    "var au=a.forceSimulation(nu).alphaDecay(0.05)",
+    "graph:alphaDecay",
+  )
+  const oldDegLoop =
+    "for(var l=0,F=0;F<H.length;F++)(H[F].source.id===i.id||H[F].target.id===i.id)&&l++;return 2+Math.sqrt(l)"
+  if (out.includes(oldDegLoop)) {
+    out = out.replaceAll(oldDegLoop, "return 2+Math.sqrt(_deg.get(i.id)||0)")
+  }
+  out = replaceOnce(
+    out,
+    'for(var k=0;k<H.length;k++){var W=H[k],U=new o.Graphics;U.eventMode="none",re.addChild(U),z.push({simulationData:W,gfx:U,color:te,alpha:1,active:!1})}',
+    'var _lg=new o.Graphics;_lg.eventMode="none";re.addChild(_lg);for(var k=0;k<H.length;k++){var W=H[k];z.push({simulationData:W,color:te,alpha:1,active:!1})}',
+    "graph:batchLinks",
+  )
+  out = replaceOnce(
+    out,
+    "function Au(){Ke(),Ve(),qe()}",
+    'var _dirty=!0,_rafId=0,_inView=!0,_kick;function Au(){Ke(),Ve(),qe(),_dirty=!0,typeof _kick==="function"&&_kick()}',
+    "graph:Au",
+  )
+  out = replaceOnce(
+    out,
+    "A.indexOf(j)===-1&&(j.alpha=F)}",
+    'A.indexOf(j)===-1&&(j.alpha=F);_dirty=!0;typeof _kick==="function"&&_kick()}',
+    "graph:zoom",
+  )
+  out = replaceOnce(
+    out,
+    "Eu=!0,_u=i.subject.id},Ye=function(i){var l=(i.x-P.x)/P.k-R/2,F=(i.y-P.y)/P.k-O/2;i.subject.fx=l-i.subject.__dragOffset.x,i.subject.fy=F-i.subject.__dragOffset.y},Ze=function(i){if(i.active||au.alphaTarget(0),i.subject.fx=null,i.subject.fy=null,Eu=!1,Wu(null),Au()",
+    'Eu=!0,_u=i.subject.id,_dirty=!0,typeof _kick==="function"&&_kick()},Ye=function(i){var l=(i.x-P.x)/P.k-R/2,F=(i.y-P.y)/P.k-O/2;i.subject.fx=l-i.subject.__dragOffset.x,i.subject.fy=F-i.subject.__dragOffset.y;_dirty=!0,typeof _kick==="function"&&_kick()},Ze=function(i){if(i.active||au.alphaTarget(0),i.subject.fx=null,i.subject.fy=null,Eu=!1,Wu(null),Au()',
+    "graph:drag",
+  )
+  out = replaceOnce(
+    out,
+    'var se=!1;function ce(){if(!se){for(var i=0;i<L.length;i++){var l=L[i],F=l.simulationData.x,A=l.simulationData.y;F!=null&&A!=null&&(l.gfx.position.set(F+R/2,A+O/2),l.label&&l.label.position.set(F+R/2,A+O/2))}for(var i=0;i<z.length;i++){var v=z[i],j=v.simulationData,N=j.source.x,K=j.source.y,gu=j.target.x,Fe=j.target.y;N!=null&&K!=null&&gu!=null&&Fe!=null&&(v.gfx.clear(),v.gfx.moveTo(N+R/2,K+O/2),v.gfx.lineTo(gu+R/2,Fe+O/2),v.gfx.stroke({alpha:v.alpha,width:1,color:v.color}))}requestAnimationFrame(ce)}}return au.on("tick",function(){}),au.restart(),Au(),ce(),function(){se=!0,au.stop();try{Z.destroy(!0)}catch{}}}',
+    'var se=!1,_io=null;function _vis(){if(document.hidden){au.stop()}else if(!se&&_inView){if(au.alpha()>0.008)au.restart();_dirty=!0;_kick()}}_kick=function(){if(se||!_inView||document.hidden||_rafId)return;_rafId=requestAnimationFrame(ce)};function ce(){_rafId=0;if(se||!_inView||document.hidden)return;for(var i=0;i<L.length;i++){var l=L[i],F=l.simulationData.x,A=l.simulationData.y;F!=null&&A!=null&&(l.gfx.position.set(F+R/2,A+O/2),l.label&&l.label.position.set(F+R/2,A+O/2))}_lg.clear();var _hasAct=!1;for(var i=0;i<z.length;i++){var v=z[i],j=v.simulationData,N=j.source.x,K=j.source.y,gu=j.target.x,Fe=j.target.y;if(N!=null&&K!=null&&gu!=null&&Fe!=null){if(v.active){_hasAct=!0;continue}_lg.moveTo(N+R/2,K+O/2);_lg.lineTo(gu+R/2,Fe+O/2)}}_lg.stroke({alpha:_u!==null?0.2:1,width:1,color:te});if(_hasAct){for(var i=0;i<z.length;i++){var v=z[i];if(!v.active)continue;var j=v.simulationData,N=j.source.x,K=j.source.y,gu=j.target.x,Fe=j.target.y;if(N!=null&&K!=null&&gu!=null&&Fe!=null){_lg.moveTo(N+R/2,K+O/2);_lg.lineTo(gu+R/2,Fe+O/2)}}_lg.stroke({alpha:1,width:1.25,color:ee})}Z.render();_dirty=!1;if(au.alpha()>0.008||Eu){_kick()}}if(typeof IntersectionObserver!=="undefined"){_io=new IntersectionObserver(function(es){_inView=es[0]?es[0].isIntersecting:!0;if(_inView&&!se){if(au.alpha()>0.008)au.restart();_dirty=!0;_kick()}},{threshold:0.01});_io.observe(d)}document.addEventListener("visibilitychange",_vis);return au.on("tick",function(){_dirty=!0;_kick()}),au.restart(),Au(),ce(),function(){se=!0;if(_rafId)cancelAnimationFrame(_rafId);_rafId=0;if(_io)_io.disconnect();document.removeEventListener("visibilitychange",_vis);au.stop();try{Z.destroy(!0)}catch{}}}',
+    "graph:idleLoop",
+  )
+  out = replaceOnce(
+    out,
+    'for(var g=document.querySelectorAll(".graph-container"),m=0;m<g.length;m++)(function(q){',
+    'for(var g=document.querySelectorAll(".graph-container"),m=0;m<g.length;m++)(function(q){if(window.innerWidth<=800&&q.closest(".home-graph-canvas-wrapper")&&!q.closest(".home-graph-canvas-wrapper").classList.contains("is-interactive"))return;',
+    "graph:mobileLazy",
+  )
+  out = replaceOnce(
+    out,
+    'document.addEventListener("nav",T)',
+    'document.addEventListener("nav",T),document.addEventListener("graph:mount-local",function(){uu()})',
+    "graph:mountListener",
+  )
+  return out
+}
+
 type ComponentResources = {
   css: string[]
   beforeDOMLoaded: string[]
@@ -299,8 +423,41 @@ function addGlobalPageResources(ctx: BuildCtx, componentResources: ComponentReso
 export const ComponentResources: QuartzEmitterPlugin = () => {
   return {
     name: "ComponentResources",
-    async *emit(ctx, _content, resources) {
+    async *emit(ctx, content, resources) {
       const cfg = ctx.cfg.configuration
+      // Emit compact metadata index (~115 KB) for initial Explorer & Graph boot without full-text payload
+      const metaIndex: Record<
+        string,
+        {
+          slug: string
+          filePath: string
+          title: string
+          links: string[]
+          tags: string[]
+          content: string
+          description: string
+        }
+      > = {}
+      for (const [_tree, file] of content) {
+        const slug = file.data.slug
+        if (!slug) continue
+        const fm = (file.data.frontmatter ?? {}) as Record<string, any>
+        metaIndex[slug] = {
+          slug,
+          filePath: (file.data.relativePath ?? "") as string,
+          title: (fm.title ?? "") as string,
+          links: (file.data.links ?? []) as string[],
+          tags: (file.data.tags ?? []) as string[],
+          content: "",
+          description: (file.data.description ?? "") as string,
+        }
+      }
+      yield write({
+        ctx,
+        slug: joinSegments("static", "metaIndex") as FullSlug,
+        ext: ".json",
+        content: JSON.stringify(metaIndex),
+      })
       // component specific scripts and styles
       const componentResources = getComponentResources(ctx)
       let googleFontsStyleSheet = ""
@@ -361,56 +518,28 @@ export const ComponentResources: QuartzEmitterPlugin = () => {
         (c) => !componentResources.componentCssStrings.has(c),
       )
 
-      // Core CSS: theme + fonts + global CSS + base styles (no per-component CSS)
+      // Core CSS: merge base + component CSS + inline plugin CSS into 1 file before customStyles
       const quartzBase = joinStyles(
         ctx.cfg.configuration.theme,
         googleFontsStyleSheet,
         ...globalCss,
         baseStyles,
       )
-      const stylesheet = `@layer quartz-base {\n${quartzBase}\n}\n${customStyles}`
+      const componentCssAll = [...componentResources.componentCssStrings].join("\n")
+      const extractedInlineResources = new Map<string, string>()
+      const inlinePluginCssList: string[] = []
+      for (const cssResource of resources.css) {
+        if (!(cssResource.inline ?? false)) continue
+        inlinePluginCssList.push(cssResource.content)
+        extractedInlineResources.set(cssResource.content, "__MERGED__")
+      }
+      const stylesheet = `@layer quartz-base {\n${quartzBase}\n${componentCssAll}\n${inlinePluginCssList.join("\n")}\n}\n${customStyles}`
 
       const prescript = await joinScripts(componentResources.beforeDOMLoaded)
-
-      let postscript: string
-      if (!useHashing) {
-        // Serve mode: monolithic IIFE bundle for fast rebuilds
-        postscript = await joinScripts(componentResources.afterDOMLoaded)
-      } else {
-        // Production: emit each afterDOMLoaded script as an individual cached file,
-        // then generate an orchestrator that imports them with correct ordering.
-        // The last script is always the SPA router (pushed last by addGlobalPageResources),
-        // which must execute after all other scripts register their nav listeners.
-        const scripts = componentResources.afterDOMLoaded
-        const scriptFilenames: string[] = []
-
-        for (let i = 0; i < scripts.length; i++) {
-          const hash = hashContent(scripts[i])
-          const slug = `static/scripts/script-${i}-${hash}`
-          const filename = `${slug}.js`
-          scriptFilenames.push(filename)
-
-          yield write({
-            ctx,
-            slug: slug as FullSlug,
-            ext: ".js",
-            content: scripts[i],
-          })
-        }
-
-        // Generate orchestrator: import all component scripts in parallel,
-        // then import SPA router last (it dispatches the initial nav event)
-        const componentImports = scriptFilenames
-          .slice(0, -1)
-          .map((f) => `import("./${f}")`)
-          .join(",\n  ")
-
-        const spaImport = `await import("./${scriptFilenames[scriptFilenames.length - 1]}");`
-
-        postscript = [`await Promise.all([\n  ${componentImports}\n]);`, spaImport]
-          .filter(Boolean)
-          .join("\n")
-      }
+      const optimizedAfterScripts = componentResources.afterDOMLoaded.map((s) =>
+        optimizeGraphScript(optimizeSearchScript(s)),
+      )
+      const postscript = await joinScripts(optimizedAfterScripts)
 
       const lightningTargets = {
         safari: (15 << 16) | (6 << 8), // 15.6
@@ -428,66 +557,7 @@ export const ComponentResources: QuartzEmitterPlugin = () => {
         include: Features.MediaQueries,
       }).code.toString()
 
-      const cssStringToFilename = new Map<string, string>()
-      for (const cssString of componentResources.componentCssStrings) {
-        if (cssStringToFilename.has(cssString)) continue
-
-        const wrapped = `@layer quartz-base {\n${cssString}\n}`
-        const minified = transform({
-          filename: "component.css",
-          code: Buffer.from(wrapped),
-          minify: true,
-          targets: lightningTargets,
-          include: Features.MediaQueries,
-        }).code.toString()
-
-        const hash = hashContent(minified)
-        const slug = `component-${hash}`
-        const filename = `${slug}.css`
-        cssStringToFilename.set(cssString, filename)
-
-        yield write({
-          ctx,
-          slug: slug as FullSlug,
-          ext: ".css",
-          content: minified,
-        })
-      }
-
-      ctx.componentCssMap = cssStringToFilename
-
-      // Extract inline CSS/JS from plugin externalResources() into external files.
-      // This prevents large inline payloads (e.g. theme CSS) from being duplicated
-      // into every HTML page's <head>.
-      const extractedInlineResources = new Map<string, string>()
-      for (const cssResource of resources.css) {
-        if (!(cssResource.inline ?? false)) continue
-
-        let output: string
-        try {
-          output = transform({
-            filename: "plugin-resource.css",
-            code: Buffer.from(cssResource.content),
-            minify: true,
-            targets: lightningTargets,
-            include: Features.MediaQueries,
-          }).code.toString()
-        } catch {
-          output = cssResource.content
-        }
-
-        const hash = hashContent(output)
-        const slug = `static/resource-style-${hash}`
-        const filename = `${slug}.css`
-        extractedInlineResources.set(cssResource.content, filename)
-
-        yield write({
-          ctx,
-          slug: slug as FullSlug,
-          ext: ".css",
-          content: output,
-        })
-      }
+      ctx.componentCssMap = new Map()
 
       for (const jsResource of resources.js) {
         if (jsResource.contentType !== "inline") continue

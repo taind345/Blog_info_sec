@@ -132,9 +132,261 @@ interface Snowflake {
 
 type WeatherMode = "rain" | "snow" | "off"
 
+// Hardware-accelerated 1-Draw-Call WebGL1 Shader for 3D Parallax Rain & Snow
+class WebGLWeatherRenderer {
+  gl: WebGLRenderingContext | null = null
+  program: WebGLProgram | null = null
+  uRes: WebGLUniformLocation | null = null
+  uTime: WebGLUniformLocation | null = null
+  uMode: WebGLUniformLocation | null = null
+  uDark: WebGLUniformLocation | null = null
+  uParallax: WebGLUniformLocation | null = null
+  uFlash: WebGLUniformLocation | null = null
+  buf: WebGLBuffer | null = null
+  canvas: HTMLCanvasElement | null = null
+  lost: boolean = false
+
+  init(canvas: HTMLCanvasElement): boolean {
+    if (this.canvas === canvas && this.gl && this.program && !this.lost) {
+      return true
+    }
+    const gl = canvas.getContext("webgl", {
+      alpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      premultipliedAlpha: true,
+      powerPreference: "low-power",
+      preserveDrawingBuffer: false,
+    })
+    if (!gl) return false
+
+    const vsSrc = `
+      attribute vec2 a_pos;
+      varying vec2 v_uv;
+      void main() {
+        v_uv = a_pos * 0.5 + 0.5;
+        gl_Position = vec4(a_pos, 0.0, 1.0);
+      }
+    `
+    const fsSrc = `
+      precision mediump float;
+      uniform vec2 u_res;
+      uniform float u_time;
+      uniform float u_mode;
+      uniform float u_dark;
+      uniform vec2 u_parallax;
+      uniform float u_flash;
+      varying vec2 v_uv;
+
+      vec3 hash13(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.xxy + p3.yzz) * p3.zyx);
+      }
+
+      float rainPlane(vec2 p, float t, float cols, float rows, float speed, float wind, float depthScale, float widthScale, float densityThresh, float seed) {
+        vec2 uv = p;
+        uv.x += uv.x * (0.04 * depthScale);
+        uv.x += uv.y * wind;
+        uv += u_parallax * depthScale;
+
+        vec2 cell = vec2(uv.x * cols, uv.y * rows + t * speed);
+        vec2 id = floor(cell);
+        vec2 gv = fract(cell) - 0.5;
+        vec3 r = hash13(id + seed);
+
+        float present = step(densityThresh, r.z);
+        float xOff = (r.x - 0.5) * 0.72;
+        float yOff = (r.y - 0.5) * 0.24;
+        float gy = gv.y - yOff;
+        float dx = abs(gv.x - xOff);
+
+        float core = smoothstep(widthScale, widthScale * 0.15, dx);
+        float lenMask = smoothstep(0.32, -0.18, gy) * smoothstep(-0.34, -0.22, gy);
+        return present * core * lenMask * (0.5 + 0.5 * r.y);
+      }
+
+      float snowPlane(vec2 p, float t, float scale, float speed, float swayAmp, float radius, float seed) {
+        vec2 uv = p * scale;
+        uv.x += u_parallax.x * (scale * 0.12);
+        uv.y += t * speed + u_parallax.y * (scale * 0.08);
+        vec2 id = floor(uv);
+        vec2 gv = fract(uv) - 0.5;
+        vec3 r = hash13(id + seed);
+
+        float present = step(0.64, r.z);
+        float sway = sin(t * (1.1 + r.x * 0.9) + r.y * 6.2831) * swayAmp;
+        vec2 center = vec2((r.x - 0.5) * 0.56 + sway, (r.y - 0.5) * 0.56);
+        float dist = length(gv - center);
+        float disc = smoothstep(radius, radius * 0.22, dist);
+        return present * disc * (0.45 + 0.55 * r.z);
+      }
+
+      void main() {
+        float invH = 1.0 / max(u_res.y, 1.0);
+        vec2 p = (gl_FragCoord.xy - 0.5 * u_res) * invH;
+        float wind = -0.13 + sin(u_time * 0.35) * 0.03;
+
+        if (u_mode < 0.5) {
+          float rFar = rainPlane(p, u_time, 66.0, 26.0, 17.5, wind * 0.55, 0.35, 0.022, 0.68, 11.7);
+          float rMid = rainPlane(p, u_time, 42.0, 15.0, 22.0, wind * 0.85, 0.68, 0.025, 0.72, 37.3);
+          float rNear = rainPlane(p, u_time, 24.0, 8.5, 26.5, wind * 1.15, 1.00, 0.028, 0.78, 71.9);
+
+          // Subtle ground mist & splash shimmer near viewport bottom
+          float floorFade = smoothstep(0.11, 0.0, v_uv.y);
+          float spGrid = fract(p.x * 26.0 + sin(u_time * 2.1) * 0.14);
+          float ripple = smoothstep(0.12, 0.0, abs(spGrid - 0.5)) * floorFade * (0.2 + 0.2 * sin(u_time * 9.0 + p.x * 38.0));
+
+          float themeGain = u_dark > 0.5 ? 1.0 : 0.52;
+          float rawA = rFar * 0.11 + rMid * 0.21 + rNear * 0.31 + ripple * 0.10 + u_flash * 0.05;
+          float alpha = clamp(rawA * themeGain, 0.0, 0.75);
+          if (alpha < 0.004) {
+            gl_FragColor = vec4(0.0);
+            return;
+          }
+
+          vec3 colFar = u_dark > 0.5 ? vec3(0.79, 0.84, 0.90) : vec3(0.45, 0.43, 0.41);
+          vec3 colMid = u_dark > 0.5 ? vec3(0.89, 0.92, 0.96) : vec3(0.39, 0.45, 0.54);
+          vec3 colNear = u_dark > 0.5 ? vec3(0.99, 0.86, 0.56) : vec3(0.71, 0.33, 0.04);
+          vec3 flashCol = vec3(0.99, 0.84, 0.45);
+
+          vec3 col = colFar * (rFar * 0.11) + colMid * (rMid * 0.21) + colNear * (rNear * 0.31 + ripple * 0.10) + flashCol * (u_flash * 0.05);
+          col /= max(rawA, 0.001);
+          gl_FragColor = vec4(clamp(col, 0.0, 1.0) * alpha, alpha);
+        } else {
+          float sFar = snowPlane(p, u_time, 15.0, 1.05, 0.11, 0.075, 5.1);
+          float sMid = snowPlane(p, u_time, 9.5, 1.45, 0.14, 0.09, 19.4);
+          float sNear = snowPlane(p, u_time, 5.5, 1.95, 0.17, 0.105, 43.8);
+
+          float themeGain = u_dark > 0.5 ? 1.0 : 0.65;
+          float rawA = sFar * 0.24 + sMid * 0.44 + sNear * 0.66;
+          float alpha = clamp(rawA * themeGain, 0.0, 0.82);
+          if (alpha < 0.004) {
+            gl_FragColor = vec4(0.0);
+            return;
+          }
+
+          vec3 snowFar = u_dark > 0.5 ? vec3(0.99, 0.95, 0.82) : vec3(0.58, 0.64, 0.72);
+          vec3 snowNear = u_dark > 0.5 ? vec3(1.0, 0.98, 0.92) : vec3(0.39, 0.45, 0.55);
+          vec3 col = (snowFar * (sFar * 0.24 + sMid * 0.28) + snowNear * (sMid * 0.16 + sNear * 0.66)) / max(rawA, 0.001);
+          gl_FragColor = vec4(clamp(col, 0.0, 1.0) * alpha, alpha);
+        }
+      }
+    `
+
+    const compile = (type: number, source: string) => {
+      const sh = gl.createShader(type)
+      if (!sh) return null
+      gl.shaderSource(sh, source)
+      gl.compileShader(sh)
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        gl.deleteShader(sh)
+        return null
+      }
+      return sh
+    }
+
+    const vs = compile(gl.VERTEX_SHADER, vsSrc)
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc)
+    if (!vs || !fs) return false
+
+    const prog = gl.createProgram()
+    if (!prog) return false
+    gl.attachShader(prog, vs)
+    gl.attachShader(prog, fs)
+    gl.linkProgram(prog)
+    gl.deleteShader(vs)
+    gl.deleteShader(fs)
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      gl.deleteProgram(prog)
+      return false
+    }
+
+    const buf = gl.createBuffer()
+    if (!buf) return false
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf)
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW)
+
+    const loc = gl.getAttribLocation(prog, "a_pos")
+    gl.enableVertexAttribArray(loc)
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
+
+    gl.useProgram(prog)
+    this.gl = gl
+    this.program = prog
+    this.buf = buf
+    this.canvas = canvas
+    this.lost = false
+    this.uRes = gl.getUniformLocation(prog, "u_res")
+    this.uTime = gl.getUniformLocation(prog, "u_time")
+    this.uMode = gl.getUniformLocation(prog, "u_mode")
+    this.uDark = gl.getUniformLocation(prog, "u_dark")
+    this.uParallax = gl.getUniformLocation(prog, "u_parallax")
+    this.uFlash = gl.getUniformLocation(prog, "u_flash")
+
+    canvas.addEventListener(
+      "webglcontextlost",
+      (ev) => {
+        ev.preventDefault()
+        this.lost = true
+      },
+      false
+    )
+    canvas.addEventListener(
+      "webglcontextrestored",
+      () => {
+        this.canvas = null
+        this.init(canvas)
+      },
+      false
+    )
+
+    return true
+  }
+
+  resize(w: number, h: number) {
+    if (!this.gl || this.lost) return
+    this.gl.viewport(0, 0, w, h)
+  }
+
+  clear() {
+    if (!this.gl || this.lost) return
+    this.gl.clearColor(0, 0, 0, 0)
+    this.gl.clear(this.gl.COLOR_BUFFER_BIT)
+  }
+
+  render(
+    w: number,
+    h: number,
+    timeSec: number,
+    isSnow: boolean,
+    isDark: boolean,
+    px: number,
+    py: number,
+    flash: number
+  ) {
+    const gl = this.gl
+    if (!gl || !this.program || this.lost) return
+    gl.viewport(0, 0, w, h)
+    gl.uniform2f(this.uRes, w, h)
+    gl.uniform1f(this.uTime, timeSec)
+    gl.uniform1f(this.uMode, isSnow ? 1.0 : 0.0)
+    gl.uniform1f(this.uDark, isDark ? 1.0 : 0.0)
+    gl.uniform2f(this.uParallax, px, py)
+    gl.uniform1f(this.uFlash, flash)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+  }
+}
+
 class CyberWeatherEngine {
   canvas: HTMLCanvasElement | null = null
   ctx: CanvasRenderingContext2D | null = null
+  glRenderer: WebGLWeatherRenderer | null = null
+  useWebGL: boolean = false
+  glTime: number = 0
+  glScrollPhase: number = 0
+  glFlash: number = 0
   animFrameId: number | null = null
   isInitialized: boolean = false
   lastTime: number = 0
@@ -238,13 +490,21 @@ class CyberWeatherEngine {
     const canvas = document.getElementById("weather-rain-canvas") as HTMLCanvasElement | null
     if (!canvas) return
 
-    const canvasChanged = this.canvas !== canvas || !this.ctx
+    const canvasChanged = this.canvas !== canvas || (!this.glRenderer && !this.ctx)
     this.canvas = canvas
     this.syncThemeCache()
     this.lastScrollY = window.scrollY || 0
 
     if (canvasChanged) {
-      this.ctx = canvas.getContext("2d", { alpha: true })
+      if (!this.glRenderer) {
+        this.glRenderer = new WebGLWeatherRenderer()
+      }
+      this.useWebGL = this.glRenderer.init(canvas)
+      if (!this.useWebGL) {
+        this.ctx = canvas.getContext("2d", { alpha: true })
+      } else {
+        this.ctx = null
+      }
       this.resize(true)
     }
 
@@ -288,12 +548,17 @@ class CyberWeatherEngine {
     const dy = nowY - this.lastScrollY
     this.lastScrollY = nowY
     this.scrollVelocity = Math.max(-24, Math.min(24, this.scrollVelocity + dy * 0.12))
+    this.glScrollPhase = (this.glScrollPhase + dy * 0.0005) % 100
 
-    this.isScrolling = true
+    if (!this.isScrolling) {
+      this.isScrolling = true
+      document.body.classList.add("is-scrolling")
+    }
     if (this.scrollTimeout) clearTimeout(this.scrollTimeout)
     this.scrollTimeout = setTimeout(() => {
       this.isScrolling = false
-    }, 110)
+      document.body.classList.remove("is-scrolling")
+    }, 140)
   }
 
   handleVisibility = () => {
@@ -422,24 +687,27 @@ class CyberWeatherEngine {
     this.width = window.innerWidth
     this.height = window.innerHeight
     this.isMobile = this.width <= 800 || (navigator.hardwareConcurrency ?? 8) <= 4
-    this.dpr = Math.min(window.devicePixelRatio || 1, this.isMobile ? 1 : 1.5)
-    this.adaptiveInterval = this.isMobile ? 28 : 16.7
+    this.dpr = this.isMobile ? 1 : Math.min(window.devicePixelRatio || 1, 1.25)
+    this.adaptiveInterval = this.isMobile ? 33.3 : 16.7
 
     this.canvas.width = Math.round(this.width * this.dpr)
     this.canvas.height = Math.round(this.height * this.dpr)
     this.canvas.style.width = `${this.width}px`
     this.canvas.style.height = `${this.height}px`
 
-    if (this.ctx) {
+    if (this.useWebGL && this.glRenderer) {
+      this.glRenderer.resize(this.canvas.width, this.canvas.height)
+    } else if (this.ctx) {
       this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
     }
 
     if (
-      forceSeed ||
-      this.farStreaks.length === 0 ||
-      prevMobile !== this.isMobile ||
-      Math.abs(prevW - this.width) > 120 ||
-      Math.abs(prevH - this.height) > 120
+      !this.useWebGL &&
+      (forceSeed ||
+        this.farStreaks.length === 0 ||
+        prevMobile !== this.isMobile ||
+        Math.abs(prevW - this.width) > 120 ||
+        Math.abs(prevH - this.height) > 120)
     ) {
       this.seedPools()
     }
@@ -526,8 +794,11 @@ class CyberWeatherEngine {
       if (this.canvas) this.canvas.classList.remove("is-active")
       this.stopAllAudio()
       this.activeLightning = null
+      this.glFlash = 0
       this.stopLoop()
-      if (this.ctx && this.canvas) {
+      if (this.useWebGL && this.glRenderer) {
+        this.glRenderer.clear()
+      } else if (this.ctx && this.canvas) {
         this.ctx.clearRect(0, 0, this.width, this.height)
       }
     }
@@ -571,20 +842,20 @@ class CyberWeatherEngine {
     const btnSnow = document.getElementById("weather-btn-snow")
     const btnOff = document.getElementById("weather-btn-off")
 
-    // Update Quick Pill button
+    // Update Quick Pill button with crisp monochrome SVG
     if (quickBtn) {
       quickBtn.classList.remove("is-weather-on", "is-rain-mode", "is-snow-mode")
       if (this.weatherMode === "rain") {
         quickBtn.classList.add("is-weather-on", "is-rain-mode")
-        quickBtn.title = "Thời tiết: Mưa 3D & tia sét (Đang bật) - Bấm để chuyển sang Tuyết rơi"
-        if (quickIcon) quickIcon.textContent = "🌧️"
+        quickBtn.title = "Thời tiết: Mưa 3D (Đang bật) — Bấm để chuyển sang Tuyết"
+        if (quickIcon) quickIcon.innerHTML = ICON_RAIN
       } else if (this.weatherMode === "snow") {
         quickBtn.classList.add("is-weather-on", "is-snow-mode")
-        quickBtn.title = "Thời tiết: Tuyết rơi & Giáng sinh (Đang bật) - Bấm để tắt"
-        if (quickIcon) quickIcon.textContent = "❄️"
+        quickBtn.title = "Thời tiết: Tuyết rơi (Đang bật) — Bấm để tắt"
+        if (quickIcon) quickIcon.innerHTML = ICON_SNOW
       } else {
-        quickBtn.title = "Thời tiết: Đang tắt - Bấm để bật Mưa 3D"
-        if (quickIcon) quickIcon.textContent = "☁️"
+        quickBtn.title = "Thời tiết: Đang tắt — Bấm để bật Mưa 3D"
+        if (quickIcon) quickIcon.innerHTML = ICON_WEATHER_OFF
       }
     }
 
@@ -605,10 +876,17 @@ class CyberWeatherEngine {
   updateSnowman() {
     const snowman = document.getElementById("cyber-snowman-corner")
     if (snowman) {
-      if (this.weatherMode === "snow") {
-        snowman.classList.add("is-active")
-      } else {
-        snowman.classList.remove("is-active")
+      snowman.setAttribute("data-weather", this.weatherMode)
+      snowman.classList.add("is-active")
+      const tooltip = snowman.querySelector(".snowman-tooltip") as HTMLElement | null
+      if (tooltip) {
+        if (this.weatherMode === "snow") {
+          tooltip.textContent = "Merry Xmas! ❄"
+        } else if (this.weatherMode === "rain") {
+          tooltip.textContent = "Stay cozy ~ ☔"
+        } else {
+          tooltip.textContent = "root@sec ~ 🐾"
+        }
       }
     }
   }
@@ -791,7 +1069,7 @@ class CyberWeatherEngine {
       return
     }
 
-    const targetInterval = this.isScrolling ? 36 : this.adaptiveInterval
+    const targetInterval = this.isScrolling ? (this.isMobile ? 45 : 34) : this.adaptiveInterval
     const deltaSinceRender = timestamp - this.lastRenderTime
     if (deltaSinceRender < targetInterval) {
       this.animFrameId = requestAnimationFrame(this.loop)
@@ -810,6 +1088,39 @@ class CyberWeatherEngine {
     this.pointerOffset += (this.pointerOffsetTarget - this.pointerOffset) * 0.08
     this.scrollVelocity *= 0.82
     if (Math.abs(this.scrollVelocity) < 0.05) this.scrollVelocity = 0
+
+    // Fast Path: 1-Draw-Call Hardware WebGL1 Fragment Shader
+    if (this.useWebGL && this.glRenderer && this.canvas && !this.glRenderer.lost) {
+      this.glTime = (this.glTime + Math.min(elapsed, 64) * 0.001) % 1000
+      if (this.weatherMode === "rain") {
+        if (Date.now() >= this.nextLightningTime) {
+          this.glFlash = 1.0
+          this.scheduleNextLightning()
+        } else if (this.glFlash > 0.01) {
+          this.glFlash *= 0.86
+        } else {
+          this.glFlash = 0
+        }
+      } else {
+        this.glFlash = 0
+      }
+
+      this.glRenderer.render(
+        this.canvas.width,
+        this.canvas.height,
+        this.glTime,
+        this.weatherMode === "snow",
+        this.isDark,
+        this.pointerOffset * 0.035,
+        this.glScrollPhase,
+        this.glFlash
+      )
+
+      if (this.shouldRunLoop()) {
+        this.animFrameId = requestAnimationFrame(this.loop)
+      }
+      return
+    }
 
     const ctx = this.ctx
     if (ctx && this.canvas) {
@@ -1155,8 +1466,9 @@ class SoundwaveEngine {
 
     const segments = 60
     const step = w / segments
+    const isDark = document.documentElement.getAttribute("saved-theme") !== "light"
 
-    // 1. Primary glowing undulating wave line (Cyber Amber-Gold #f5b82e, zero shadowBlur overhead)
+    // 1. Primary undulating wave line (Brushed Gold in dark, Burnished Amber in light)
     ctx.beginPath()
     for (let i = 0; i <= segments; i++) {
       const x = i * step
@@ -1169,18 +1481,18 @@ class SoundwaveEngine {
       if (i === 0) ctx.moveTo(x, y)
       else ctx.lineTo(x, y)
     }
-    ctx.lineWidth = 4.5
-    ctx.strokeStyle = "rgba(245, 184, 46, 0.22)"
+    ctx.lineWidth = 4.0
+    ctx.strokeStyle = isDark ? "rgba(245, 184, 46, 0.18)" : "rgba(180, 83, 9, 0.14)"
     ctx.stroke()
 
-    ctx.lineWidth = 2.0
-    ctx.strokeStyle = "#f5b82e"
+    ctx.lineWidth = 1.8
+    ctx.strokeStyle = isDark ? "#f5b82e" : "#b45309"
     ctx.stroke()
 
-    // 2. Secondary translucent harmonic wave line (Warm Gold/Copper)
+    // 2. Secondary translucent harmonic wave line
     ctx.beginPath()
-    ctx.lineWidth = 1.2
-    ctx.strokeStyle = "rgba(251, 191, 36, 0.38)"
+    ctx.lineWidth = 1.1
+    ctx.strokeStyle = isDark ? "rgba(251, 191, 36, 0.32)" : "rgba(217, 119, 6, 0.28)"
 
     for (let i = 0; i <= segments; i++) {
       const x = i * step
@@ -1196,6 +1508,19 @@ class SoundwaveEngine {
     ctx.stroke()
   }
 }
+
+// Monochrome Lucide-style Inline SVG Icons (Zero OS Emojis)
+const ICON_RAIN = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M16 14v6"/><path d="M8 14v6"/><path d="M12 16v6"/></svg>`
+const ICON_SNOW = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="12" y2="12"/><line x1="12" x2="12" y1="2" y2="22"/><path d="m20 16-4-4 4-4"/><path d="m4 8 4 4-4 4"/><path d="m16 4-4 4-4-4"/><path d="m8 20 4-4 4 4"/></svg>`
+const ICON_WEATHER_OFF = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22.61 16.95A5 5 0 0 0 18 10h-1.26a8 8 0 0 0-7.05-6M5 5a8 8 0 0 0 4 15h9a5 5 0 0 0 1.7-.3"/><line x1="2" x2="22" y1="2" y2="22"/></svg>`
+
+const ICON_REPEAT_ALL = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>`
+const ICON_REPEAT_ONE = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/><path d="M11 10h1v4"/></svg>`
+const ICON_SHUFFLE = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22"/><path d="m18 2 4 4-4 4"/><path d="M2 6h1.9c1.5 0 2.9.9 3.6 2.2"/><path d="M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8"/><path d="m18 14 4 4-4 4"/></svg>`
+
+const ICON_VOL_MUTE = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>`
+const ICON_VOL_LOW = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>`
+const ICON_VOL_HIGH = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`
 
 export {}
 
@@ -1286,32 +1611,45 @@ function initBgmPlayer() {
       updateDurationDisplay()
     })
 
-    localStorage.removeItem("bgm_user_paused")
-    setupFirstGestureTrigger()
+    const savedIdx = parseInt(localStorage.getItem("bgm_idx") || "0", 10)
+    const initialIdx =
+      !isNaN(savedIdx) && savedIdx >= 0 && savedIdx < FALLBACK_PLAYLIST.length ? savedIdx : 0
+    window.__bgm_player.currentIndex = initialIdx
 
-    // Progressive Staggered Loading
-    setTimeout(() => {
+    localStorage.removeItem("bgm_user_paused")
+
+    // Zero-preload boot: defer tiny playlist.json metadata fetch to idle time, load MP3 only on user click
+    const fetchPlaylistMeta = () => {
       fetch(resolveAssetUrl("static/music/playlist.json"))
         .then((res) => (res.ok ? res.json() : null))
         .then((data: Track[]) => {
           if (Array.isArray(data) && data.length > 0 && window.__bgm_player) {
             window.__bgm_player.playlist = data
+            if (window.__bgm_player.currentIndex >= data.length) {
+              window.__bgm_player.currentIndex = 0
+            }
             renderTracklist()
             updatePillInfo()
           }
         })
         .catch(() => {})
-
-      loadTrack(0, true)
-      attemptAutoplay()
-    }, 300)
+    }
+    if (typeof (window as any).requestIdleCallback === "function") {
+      ;(window as any).requestIdleCallback(fetchPlaylistMeta, { timeout: 1500 })
+    } else {
+      setTimeout(fetchPlaylistMeta, 400)
+    }
   }
 
   // 2. Render DOM Elements immediately (zero lag layout)
   ensurePlayerDom()
+  setupFirstGestureTrigger()
   updatePlayVisuals(window.__bgm_player.isPlaying)
   updatePillInfo()
   renderTracklist()
+  if (!window.__bgm_player.isPlaying) {
+    showAutoplayPrompt()
+  }
 
   // 3. Staggered Weather Canvas & Soundwave Engine Start
   if (!window.__cyber_weather) {
@@ -1326,6 +1664,16 @@ function initBgmPlayer() {
   }, 200)
 }
 
+function ensureTrackSrcLoaded(p: BgmGlobalState): Track | null {
+  const track = p.playlist[p.currentIndex]
+  if (!track) return null
+  const fullSrc = resolveAssetUrl(track.src)
+  if (p.audio.src !== fullSrc && !p.audio.src.endsWith(encodeURI(track.file))) {
+    p.audio.src = fullSrc
+  }
+  return track
+}
+
 function loadTrack(index: number, autoPlay: boolean = true) {
   const p = window.__bgm_player
   if (!p || p.playlist.length === 0) return
@@ -1336,11 +1684,8 @@ function loadTrack(index: number, autoPlay: boolean = true) {
   p.currentIndex = index
   localStorage.setItem("bgm_idx", String(index))
 
-  const track = p.playlist[index]
-  const fullSrc = resolveAssetUrl(track.src)
-
-  if (p.audio.src !== fullSrc && !p.audio.src.endsWith(encodeURI(track.file))) {
-    p.audio.src = fullSrc
+  if (autoPlay || p.audio.src) {
+    ensureTrackSrcLoaded(p)
   }
 
   updatePillInfo()
@@ -1355,7 +1700,7 @@ function loadTrack(index: number, autoPlay: boolean = true) {
         window.__cyber_weather.startWeatherAudio()
       }
     }).catch(() => {
-      attemptAutoplay()
+      showAutoplayPrompt()
     })
   }
 }
@@ -1394,6 +1739,7 @@ function togglePlayPause() {
   hideAutoplayPrompt()
 
   if (p.audio.paused) {
+    ensureTrackSrcLoaded(p)
     p.audio.muted = false
     p.audio.volume = p.volume > 0 ? p.volume : 0.7
     p.audio.play().then(() => {
@@ -1412,81 +1758,35 @@ function togglePlayPause() {
   }
 }
 
-function attemptAutoplay() {
-  const p = window.__bgm_player
-  if (!p) return
-
-  p.audio.muted = false
-  p.audio.volume = p.volume > 0 ? p.volume : 0.7
-
-  const playPromise = p.audio.play()
-  if (playPromise !== undefined) {
-    playPromise
-      .then(() => {
-        p.isPlaying = true
-        updatePlayVisuals(true)
-        hideAutoplayPrompt()
-        if (window.__cyber_weather && window.__cyber_weather.isWeatherActive) {
-          window.__cyber_weather.startWeatherAudio()
-        }
-      })
-      .catch((err) => {
-        console.log("[BGM] Autoplay policy held unmuted playback. Starting active timeline:", err)
-        p.audio.muted = true
-        p.audio.play().then(() => {
-          p.isPlaying = true
-          updatePlayVisuals(true)
-        }).catch(() => {})
-
-        showAutoplayPrompt()
-        setupFirstGestureTrigger()
-      })
-  }
-}
-
 function setupFirstGestureTrigger() {
-  const events = ["click", "pointerdown", "mousedown", "touchstart", "keydown", "wheel"]
+  const promptBtn = document.getElementById("bgm-prompt-btn")
+  const promptBanner = document.getElementById("bgm-autoplay-prompt")
+  if (!promptBanner || (promptBanner as any).__prompt_bound) return
+  ;(promptBanner as any).__prompt_bound = true
 
-  const unlockAndPlay = () => {
+  const unlockAndPlay = (e: Event) => {
+    e.stopPropagation()
     const p = window.__bgm_player
     if (p) {
+      ensureTrackSrcLoaded(p)
       p.audio.muted = false
       p.audio.volume = p.volume > 0 ? p.volume : 0.7
-      p.audio.play().then(() => {
-        p.isPlaying = true
-        updatePlayVisuals(true)
-        hideAutoplayPrompt()
-      }).catch(() => {})
+      p.audio
+        .play()
+        .then(() => {
+          p.isPlaying = true
+          updatePlayVisuals(true)
+          hideAutoplayPrompt()
+        })
+        .catch(() => {})
     }
-
     if (window.__cyber_weather && window.__cyber_weather.isWeatherActive) {
       window.__cyber_weather.startWeatherAudio()
     }
-
-    removeListeners()
   }
 
-  const removeListeners = () => {
-    events.forEach((evt) => {
-      window.removeEventListener(evt, unlockAndPlay, true)
-      document.removeEventListener(evt, unlockAndPlay, true)
-    })
-  }
-
-  events.forEach((evt) => {
-    window.addEventListener(evt, unlockAndPlay, { passive: true, capture: true })
-    document.addEventListener(evt, unlockAndPlay, { passive: true, capture: true })
-  })
-
-  const promptBtn = document.getElementById("bgm-prompt-btn")
-  const promptBanner = document.getElementById("bgm-autoplay-prompt")
-  promptBtn?.addEventListener("click", (e) => {
-    e.stopPropagation()
-    unlockAndPlay()
-  })
-  promptBanner?.addEventListener("click", () => {
-    unlockAndPlay()
-  })
+  promptBtn?.addEventListener("click", unlockAndPlay)
+  promptBanner.addEventListener("click", unlockAndPlay)
 }
 
 function showAutoplayPrompt() {
@@ -1516,211 +1816,285 @@ function ensurePlayerDom() {
       <!-- Ambient Rain Canvas & Glass Water Simulation -->
       <canvas id="weather-rain-canvas" class="weather-rain-canvas"></canvas>
 
-      <!-- Interactive Christmas Snowman in Screen Corner (Tuyết rơi & Noel) -->
-      <div class="cyber-snowman-corner" id="cyber-snowman-corner" title="⛄ Chạm vào tớ để nhảy múa!">
-        <div class="snowman-tooltip">Merry Christmas! 🎄✨</div>
-        <svg class="snowman-svg" viewBox="0 0 120 140" width="86" height="100" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <!-- Ground Snow Drift -->
-          <ellipse cx="60" cy="133" rx="46" ry="7" fill="rgba(255, 255, 255, 0.55)" />
-          <ellipse cx="60" cy="131" rx="36" ry="5" fill="#fef3c7" />
+      <!-- Interactive 8-Bit Pixel Mascot in Bottom-Left Corner (Cat in Rain/Off, Snowman in Snow) -->
+      <div class="cyber-snowman-corner is-active" id="cyber-snowman-corner" data-weather="rain" title="✨ Chạm vào tớ!">
+        <div class="snowman-tooltip">Stay cozy ~ ☔</div>
 
-          <!-- Left Twig Arm (Waving hello) -->
-          <g class="snowman-arm-left">
-            <path d="M35 88 C25 82 15 72 10 65 M15 72 L12 80 M18 70 L26 66" stroke="#854d0e" stroke-width="3" stroke-linecap="round" />
-          </g>
-
-          <!-- Right Twig Arm -->
-          <g class="snowman-arm-right">
-            <path d="M85 88 C95 85 106 78 112 74 M102 81 L108 86 M104 79 L100 70" stroke="#854d0e" stroke-width="3" stroke-linecap="round" />
-          </g>
-
-          <!-- Snowman Bottom Ball -->
-          <circle cx="60" cy="104" r="28" fill="url(#snowGrad)" stroke="rgba(245, 184, 46, 0.45)" stroke-width="1.5" />
-          <!-- Cyber Core Gold Buttons -->
-          <circle cx="60" cy="95" r="2.8" fill="#f5b82e" />
-          <circle cx="60" cy="106" r="2.8" fill="#fb923c" />
-          <circle cx="60" cy="117" r="2.8" fill="#f5b82e" />
-
-          <!-- Snowman Head Ball -->
-          <circle cx="60" cy="62" r="20" fill="url(#snowGrad)" stroke="rgba(245, 184, 46, 0.45)" stroke-width="1.5" />
-
-          <!-- Blushing Cheeks -->
-          <ellipse cx="48" cy="68" rx="3" ry="2" fill="rgba(244, 63, 94, 0.4)" />
-          <ellipse cx="72" cy="68" rx="3" ry="2" fill="rgba(244, 63, 94, 0.4)" />
-
-          <!-- Coal Eyes with Blinking Animation -->
-          <g class="snowman-eyes">
-            <ellipse cx="53" cy="59" rx="2.5" ry="3" fill="#0f172a" />
-            <circle cx="54" cy="58" r="0.8" fill="#ffffff" />
-            <ellipse cx="67" cy="59" rx="2.5" ry="3" fill="#0f172a" />
-            <circle cx="68" cy="58" r="0.8" fill="#ffffff" />
-          </g>
-
-          <!-- Glowing Carrot Nose -->
-          <polygon points="60,63 59,67 43,67" fill="#f97316" stroke="#ea580c" stroke-width="0.8" />
-
-          <!-- Friendly Smile -->
-          <circle cx="53" cy="72" r="1.2" fill="#334155" />
-          <circle cx="57" cy="74" r="1.2" fill="#334155" />
-          <circle cx="63" cy="74" r="1.2" fill="#334155" />
-          <circle cx="67" cy="72" r="1.2" fill="#334155" />
-
-          <!-- Festive Scarf -->
-          <g class="snowman-scarf">
-            <path d="M42 75 C48 79 72 79 78 75 C80 81 74 86 60 86 C46 86 40 81 42 75 Z" fill="#ef4444" stroke="#b91c1c" stroke-width="1" />
-            <line x1="50" y1="76" x2="52" y2="84" stroke="#ffffff" stroke-width="1.5" stroke-dasharray="2 2" />
-            <line x1="68" y1="76" x2="66" y2="84" stroke="#ffffff" stroke-width="1.5" stroke-dasharray="2 2" />
-            <!-- Fluttering Scarf Tail -->
-            <path class="scarf-tail" d="M68 81 C72 88 75 97 78 106 C74 107 68 105 66 99 C66 92 67 86 68 81 Z" fill="#dc2626" />
-            <line x1="72" y1="106" x2="72" y2="110" stroke="#fef08a" stroke-width="1.2" />
-            <line x1="75" y1="106" x2="76" y2="110" stroke="#fef08a" stroke-width="1.2" />
-          </g>
-
+        <!-- 8-Bit Pixel Snowman (16x20 grid, shown in snow mode) -->
+        <svg class="pixel-sprite pixel-sprite-snowman" viewBox="0 0 16 20" width="56" height="70" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
           <!-- Top Hat -->
-          <g class="snowman-hat">
-            <ellipse cx="60" cy="46" rx="24" ry="4.5" fill="#1e293b" stroke="#0f172a" stroke-width="1" />
-            <path d="M46 44 L49 18 C49 16 52 14 60 14 C68 14 71 16 71 18 L74 44 Z" fill="#1e293b" stroke="#0f172a" stroke-width="1" />
-            <!-- Festive Hat Ribbon -->
-            <path d="M48 42 L48.5 36 C54 38 66 38 71.5 36 L72 42 Z" fill="#ef4444" />
-            <!-- Cyber Gold Holly -->
-            <circle cx="68" cy="37" r="2.2" fill="#fbbf24" />
-            <circle cx="71" cy="35" r="1.8" fill="#f43f5e" />
+          <rect x="5" y="1" width="6" height="2" fill="#27272a" />
+          <rect x="6" y="1" width="1" height="2" fill="#52525b" />
+          <rect x="5" y="3" width="6" height="1" fill="#dc2626" />
+          <rect x="9" y="3" width="1" height="1" fill="#f5b82e" />
+          <rect x="3" y="4" width="10" height="1" fill="#18181b" />
+          <!-- Head -->
+          <rect x="5" y="5" width="6" height="1" fill="#ffffff" />
+          <rect x="4" y="6" width="8" height="3" fill="#ffffff" />
+          <rect x="4" y="6" width="1" height="3" fill="#e2e8f0" />
+          <rect x="5" y="9" width="6" height="1" fill="#fef3c7" />
+          <!-- Blinking Pixel Eyes -->
+          <g class="px-eyes">
+            <rect x="6" y="6" width="1" height="1" fill="#09090b" />
+            <rect x="9" y="6" width="1" height="1" fill="#09090b" />
           </g>
+          <!-- Carrot Nose & Rosy Cheeks -->
+          <rect x="4" y="7" width="3" height="1" fill="#f97316" />
+          <rect x="4" y="7" width="1" height="1" fill="#fb923c" />
+          <rect x="5" y="8" width="1" height="1" fill="#fda4af" />
+          <rect x="10" y="8" width="1" height="1" fill="#fda4af" />
+          <!-- Scarf -->
+          <rect x="4" y="10" width="8" height="1" fill="#dc2626" />
+          <rect x="5" y="10" width="2" height="1" fill="#fef08a" />
+          <rect x="9" y="10" width="2" height="1" fill="#fef08a" />
+          <g class="px-scarf-tail">
+            <rect x="10" y="11" width="2" height="2" fill="#dc2626" />
+            <rect x="11" y="13" width="1" height="1" fill="#fde68a" />
+          </g>
+          <!-- Body -->
+          <rect x="4" y="11" width="6" height="1" fill="#ffffff" />
+          <rect x="3" y="12" width="10" height="5" fill="#ffffff" />
+          <rect x="3" y="12" width="1" height="5" fill="#e2e8f0" />
+          <rect x="12" y="12" width="1" height="5" fill="#cbd5e1" />
+          <rect x="4" y="17" width="8" height="1" fill="#fef3c7" />
+          <!-- Gold Pixel Buttons -->
+          <rect x="7" y="12" width="1" height="1" fill="#f5b82e" />
+          <rect x="7" y="14" width="1" height="1" fill="#fb923c" />
+          <rect x="7" y="16" width="1" height="1" fill="#f5b82e" />
+          <!-- Twig Arms -->
+          <g class="px-arm-left">
+            <rect x="2" y="12" width="1" height="1" fill="#92400e" />
+            <rect x="1" y="11" width="1" height="1" fill="#92400e" />
+            <rect x="0" y="10" width="2" height="1" fill="#b45309" />
+          </g>
+          <g class="px-arm-right">
+            <rect x="13" y="12" width="1" height="1" fill="#92400e" />
+            <rect x="14" y="13" width="2" height="1" fill="#b45309" />
+          </g>
+          <!-- Snow Base -->
+          <rect x="2" y="18" width="12" height="1" fill="#e2e8f0" />
+          <rect x="3" y="19" width="10" height="1" fill="rgba(245, 184, 46, 0.3)" />
+        </svg>
 
-          <defs>
-            <linearGradient id="snowGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stop-color="#ffffff" />
-              <stop offset="70%" stop-color="#fefce8" />
-              <stop offset="100%" stop-color="#fde68a" />
-            </linearGradient>
-          </defs>
+        <!-- 8-Bit Obsidian Hacker Cat (16x20 grid, shown in rain/off mode) -->
+        <svg class="pixel-sprite pixel-sprite-cat" viewBox="0 0 16 20" width="56" height="70" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <!-- Amber-Gold Pixel Umbrella (shown in rain mode) -->
+          <g class="px-umbrella">
+            <rect x="9" y="0" width="2" height="1" fill="#fcd34d" />
+            <rect x="6" y="1" width="8" height="1" fill="#f5b82e" />
+            <rect x="5" y="2" width="10" height="1" fill="#f5b82e" />
+            <rect x="7" y="1" width="3" height="1" fill="#fde68a" />
+            <rect x="4" y="3" width="12" height="1" fill="#d97706" />
+            <rect x="4" y="3" width="1" height="1" fill="#b45309" />
+            <rect x="15" y="3" width="1" height="1" fill="#b45309" />
+            <rect x="11" y="4" width="1" height="10" fill="#a1a1aa" />
+            <rect x="10" y="14" width="1" height="1" fill="#d4d4d8" />
+          </g>
+          <!-- Cat Ears -->
+          <rect x="3" y="5" width="1" height="2" fill="#3f3f46" />
+          <rect x="4" y="6" width="1" height="1" fill="#fb923c" />
+          <rect x="9" y="5" width="1" height="2" fill="#3f3f46" />
+          <rect x="8" y="6" width="1" height="1" fill="#fb923c" />
+          <!-- Cat Head -->
+          <rect x="3" y="7" width="7" height="4" fill="#18181b" />
+          <rect x="3" y="7" width="1" height="4" fill="#3f3f46" />
+          <rect x="4" y="6" width="5" height="1" fill="#3f3f46" />
+          <rect x="9" y="7" width="1" height="4" fill="#27272a" />
+          <!-- Blinking Amber-Gold Pixel Eyes -->
+          <g class="px-eyes">
+            <rect x="4" y="8" width="1" height="1" fill="#f5b82e" />
+            <rect x="5" y="8" width="1" height="1" fill="#fef3c7" />
+            <rect x="7" y="8" width="1" height="1" fill="#f5b82e" />
+            <rect x="8" y="8" width="1" height="1" fill="#fef3c7" />
+          </g>
+          <!-- Pink Nose -->
+          <rect x="6" y="9" width="1" height="1" fill="#fb7185" />
+          <!-- Gold Collar -->
+          <rect x="4" y="11" width="5" height="1" fill="#f5b82e" />
+          <rect x="6" y="11" width="1" height="1" fill="#fef3c7" />
+          <!-- Cat Body -->
+          <rect x="3" y="12" width="7" height="5" fill="#18181b" />
+          <rect x="3" y="12" width="1" height="5" fill="#3f3f46" />
+          <rect x="5" y="12" width="3" height="4" fill="#27272a" />
+          <rect x="9" y="12" width="1" height="5" fill="#27272a" />
+          <!-- Paws -->
+          <rect x="3" y="17" width="2" height="1" fill="#71717a" />
+          <rect x="7" y="17" width="2" height="1" fill="#71717a" />
+          <!-- Animated Pixel Tail -->
+          <g class="px-tail">
+            <rect x="10" y="16" width="2" height="1" fill="#27272a" />
+            <rect x="12" y="15" width="1" height="1" fill="#3f3f46" />
+            <rect x="13" y="13" width="1" height="2" fill="#3f3f46" />
+            <rect x="12" y="12" width="1" height="1" fill="#f5b82e" />
+          </g>
+          <!-- Ground Shadow -->
+          <rect x="2" y="18" width="9" height="1" fill="rgba(245, 184, 46, 0.25)" />
         </svg>
       </div>
 
-      <!-- Autoplay Unlock Prompt Banner (Cyber HUD) -->
-      <div class="bgm-autoplay-prompt" id="bgm-autoplay-prompt" style="display: none;" title="Bấm vào để mở âm thanh ngay">
-        <span class="prompt-pulse-dot"></span>
-        <span class="prompt-text">🎵 Chạm để bật nhạc nền &amp; mưa</span>
-        <button class="prompt-btn" id="bgm-prompt-btn">BẬT ▶</button>
-      </div>
-
-      <!-- Floating Vinyl Record Widget -->
-      <div class="bgm-floating-widget" id="bgm-floating-widget">
-        <!-- Floating Music Notes -->
-        <div class="bgm-floating-notes" id="bgm-floating-notes">
-          <span class="bgm-note note-1">♪</span>
-          <span class="bgm-note note-2">♫</span>
-          <span class="bgm-note note-3">♬</span>
+      <!-- Ambient Animated 8-Bit Pixel Icons (Desktop Edges, Zero Click Interference) -->
+      <div class="pixel-ambient-sprites" id="pixel-ambient-sprites" aria-hidden="true">
+        <!-- Top-Right Pixel Crescent Moon & Twinkling Stars -->
+        <div class="pixel-anchor pixel-anchor-top-right">
+          <svg class="pixel-sprite" viewBox="0 0 20 16" width="44" height="35" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg">
+            <!-- Pixel Crescent Moon -->
+            <rect x="8" y="2" width="4" height="1" fill="#fcd34d" />
+            <rect x="6" y="3" width="3" height="1" fill="#f5b82e" />
+            <rect x="5" y="4" width="3" height="2" fill="#f5b82e" />
+            <rect x="4" y="6" width="3" height="4" fill="#f5b82e" />
+            <rect x="5" y="10" width="3" height="2" fill="#d97706" />
+            <rect x="6" y="12" width="4" height="1" fill="#d97706" />
+            <rect x="8" y="13" width="5" height="1" fill="#b45309" />
+            <rect x="11" y="11" width="2" height="2" fill="#f5b82e" />
+            <!-- Twinkling Pixel Star 1 -->
+            <g class="px-star-1">
+              <rect x="2" y="3" width="1" height="3" fill="#fef3c7" />
+              <rect x="1" y="4" width="3" height="1" fill="#fef3c7" />
+            </g>
+            <!-- Twinkling Pixel Star 2 -->
+            <g class="px-star-2">
+              <rect x="16" y="8" width="1" height="3" fill="#fb923c" />
+              <rect x="15" y="9" width="3" height="1" fill="#fb923c" />
+            </g>
+          </svg>
         </div>
 
-        <!-- Vinyl Disc -->
-        <div class="bgm-vinyl-wrapper" id="bgm-vinyl-btn" title="Bấm để mở Trình phát nhạc Jukebox">
-          <div class="bgm-radar-rings">
-            <span class="radar-ring ring-1"></span>
-            <span class="radar-ring ring-2"></span>
-          </div>
+        <!-- Lower-Right Floating Pixel Firefly / Cyber Lantern -->
+        <div class="pixel-anchor pixel-anchor-right-mid">
+          <svg class="pixel-sprite" viewBox="0 0 14 14" width="32" height="32" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg">
+            <!-- Fluttering Pixel Wings -->
+            <g class="px-wings">
+              <rect x="2" y="4" width="2" height="2" fill="rgba(254, 243, 199, 0.55)" />
+              <rect x="10" y="4" width="2" height="2" fill="rgba(254, 243, 199, 0.55)" />
+            </g>
+            <!-- Firefly Body -->
+            <rect x="5" y="4" width="4" height="1" fill="#3f3f46" />
+            <rect x="4" y="5" width="6" height="4" fill="#f5b82e" />
+            <rect x="5" y="6" width="4" height="2" fill="#fef3c7" />
+            <rect x="5" y="9" width="4" height="1" fill="#d97706" />
+            <!-- Micro Sparkle Trail -->
+            <g class="px-star-1">
+              <rect x="6" y="11" width="2" height="1" fill="#fde68a" />
+              <rect x="7" y="12" width="1" height="1" fill="#fb923c" />
+            </g>
+          </svg>
+        </div>
+
+        <!-- Mid-Left Subtle Pixel Star -->
+        <div class="pixel-anchor pixel-anchor-left-mid">
+          <svg class="pixel-sprite" viewBox="0 0 12 12" width="24" height="24" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg">
+            <g class="px-star-2">
+              <rect x="5" y="2" width="1" height="5" fill="#f5b82e" />
+              <rect x="3" y="4" width="5" height="1" fill="#f5b82e" />
+              <rect x="5" y="4" width="1" height="1" fill="#fef3c7" />
+            </g>
+            <g class="px-star-1">
+              <rect x="9" y="8" width="1" height="1" fill="#fb923c" />
+            </g>
+          </svg>
+        </div>
+      </div>
+
+      <!-- Autoplay Unlock Prompt Banner -->
+      <div class="bgm-autoplay-prompt" id="bgm-autoplay-prompt" style="display: none;" title="Bấm vào để mở âm thanh ngay">
+        <span class="prompt-icon">${ICON_VOL_HIGH}</span>
+        <span class="prompt-text">Bật âm thanh &amp; hiệu ứng mưa</span>
+        <button class="prompt-btn" id="bgm-prompt-btn">Bật</button>
+      </div>
+
+      <!-- Minimalist Hi-Fi Floating Dock Pill -->
+      <div class="bgm-floating-widget" id="bgm-floating-widget">
+        <!-- Minimalist Brushed Disc -->
+        <div class="bgm-vinyl-wrapper" id="bgm-vinyl-btn" title="Mở trình phát nhạc">
           <div class="bgm-vinyl-disc" id="bgm-vinyl-disc">
             <div class="vinyl-groove-inner"></div>
             <div class="vinyl-center-label">
-              <svg viewBox="0 0 24 24" class="vinyl-music-icon" fill="currentColor">
-                <path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/>
+              <svg viewBox="0 0 24 24" class="vinyl-music-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
               </svg>
             </div>
           </div>
-          <!-- Tonearm needle -->
-          <div class="bgm-tonearm" id="bgm-tonearm">
-            <div class="tonearm-base"></div>
-            <div class="tonearm-arm"></div>
-            <div class="tonearm-head"></div>
-          </div>
         </div>
 
-        <!-- Mini HUD Pill -->
+        <!-- Mini Track Info -->
         <div class="bgm-hud-pill">
-          <div class="pill-left-click" id="bgm-pill-info" title="Xem thông tin bài hát / Danh sách nhạc">
+          <div class="pill-left-click" id="bgm-pill-info" title="Xem danh sách phát">
+            <div class="pill-title-marquee">
+              <span class="pill-track-title" id="bgm-track-title">Tình Yêu Mới</span>
+            </div>
             <div class="pill-status-row">
-              <span class="pill-dot"></span>
-              <span class="pill-badge" id="bgm-status-badge">[BGM READY]</span>
               <div class="pill-equalizer" id="bgm-pill-eq">
                 <span class="eq-bar bar-1"></span>
                 <span class="eq-bar bar-2"></span>
                 <span class="eq-bar bar-3"></span>
-                <span class="eq-bar bar-4"></span>
               </div>
-            </div>
-            <div class="pill-title-marquee">
-              <span class="pill-track-title" id="bgm-track-title">Tình Yêu Mới • Chillies</span>
+              <span class="pill-artist" id="bgm-pill-artist">Chillies</span>
             </div>
           </div>
+          <span class="pill-divider" aria-hidden="true"></span>
           <div class="pill-actions">
             <button class="pill-btn" id="bgm-quick-play" title="Phát / Tạm dừng" aria-label="Play or Pause">
-              <svg class="icon-play" viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
-              <svg class="icon-pause" viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+              <svg class="icon-play" viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+              <svg class="icon-pause" viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
             </button>
             <button class="pill-btn" id="bgm-quick-next" title="Bài tiếp theo" aria-label="Next track">
-              <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" x2="19" y1="5" y2="19"/></svg>
             </button>
-            <button class="pill-btn weather-toggle-btn is-weather-on" id="bgm-quick-weather" title="Thời tiết: Bật/Đổi hiệu ứng (Mưa 🌧️ / Tuyết ❄️ / Tắt ☁️)" aria-label="Toggle Weather FX">
-              <span class="weather-icon-indicator">🌧️</span>
+            <button class="pill-btn weather-toggle-btn is-weather-on" id="bgm-quick-weather" title="Chuyển hiệu ứng thời tiết" aria-label="Toggle Weather FX">
+              <span class="weather-icon-indicator">${ICON_RAIN}</span>
             </button>
-            <button class="pill-btn" id="bgm-quick-playlist" title="Chọn nhạc trong thư mục" aria-label="Open playlist">
-              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+            <button class="pill-btn" id="bgm-quick-playlist" title="Mở danh sách nhạc" aria-label="Open playlist">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15V6"/><path d="M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/></svg>
             </button>
           </div>
         </div>
       </div>
 
-      <!-- Tactical Jukebox Modal / Playlist Drawer -->
+      <!-- Minimalist Hi-Fi Studio Audio Modal -->
       <div class="bgm-modal-backdrop" id="bgm-modal-backdrop" style="display: none;">
         <div class="bgm-modal-container" id="bgm-modal-container">
-          <!-- Terminal Header -->
+          <!-- Clean Header -->
           <div class="bgm-modal-header">
-            <div class="terminal-dots">
-              <span class="dot dot-red" id="bgm-modal-dot-close"></span>
-              <span class="dot dot-yellow"></span>
-              <span class="dot dot-green"></span>
-              <span class="terminal-path">audio://playlist/tactical-jukebox.stream</span>
+            <div class="bgm-modal-title-group">
+              <span class="modal-status-dot"></span>
+              <span class="modal-title-text">Ambient Audio</span>
+              <span class="modal-track-counter" id="bgm-track-counter">01 / 05</span>
             </div>
-            <div class="bgm-modal-header-actions">
-              <span class="bgm-hud-badge">[CYBER DECK AUDIO]</span>
-              <button class="bgm-modal-close" id="bgm-modal-close-btn" title="Đóng cửa sổ">✕</button>
-            </div>
+            <button class="bgm-modal-close" id="bgm-modal-close-btn" title="Đóng" aria-label="Đóng">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+            </button>
           </div>
 
           <!-- Modal Body -->
           <div class="bgm-modal-body">
-            <!-- Spotlight: Big Vinyl & Spacious Controls -->
+            <!-- Now Playing Card -->
             <div class="bgm-spotlight">
-              <div class="spotlight-vinyl-box">
-                <div class="spotlight-vinyl-disc" id="bgm-spotlight-disc">
-                  <div class="spotlight-vinyl-grooves"></div>
-                  <div class="spotlight-center-label">
-                    <svg viewBox="0 0 24 24" class="spotlight-music-icon" fill="currentColor">
-                      <path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/>
-                    </svg>
+              <div class="spotlight-top">
+                <div class="spotlight-vinyl-box">
+                  <div class="spotlight-vinyl-disc" id="bgm-spotlight-disc">
+                    <div class="spotlight-center-label">
+                      <svg viewBox="0 0 24 24" class="spotlight-music-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
+                      </svg>
+                    </div>
                   </div>
                 </div>
-                <div class="spotlight-tonearm" id="bgm-spotlight-tonearm">
-                  <div class="tonearm-base"></div>
-                  <div class="tonearm-arm"></div>
-                  <div class="tonearm-head"></div>
+
+                <div class="spotlight-meta">
+                  <div class="spotlight-badge-row">
+                    <span class="spotlight-status-tag" id="spotlight-status-tag">Đang phát</span>
+                  </div>
+                  <div class="spotlight-track-title" id="bgm-spotlight-title">---</div>
+                  <div class="spotlight-artist" id="bgm-spotlight-artist">---</div>
                 </div>
               </div>
 
-              <div class="spotlight-info">
-                <div class="spotlight-badge-row">
-                  <span class="spotlight-status-tag" id="spotlight-status-tag">NOW PLAYING</span>
-                  <span class="spotlight-format-tag">[44.1 kHz • Hi-Fi]</span>
-                </div>
-                <div class="spotlight-track-title" id="bgm-spotlight-title">---</div>
-                <div class="spotlight-artist" id="bgm-spotlight-artist">---</div>
-
-                <!-- Animated Undulating Music Wave Line (Sóng âm uốn lượn) -->
-                <div class="bgm-soundwave-container" id="bgm-soundwave-container" title="Audio Waveform Visualizer">
-                  <canvas id="bgm-soundwave-canvas" class="bgm-soundwave-canvas" height="34"></canvas>
+              <!-- Recessed Waveform & Scrubber -->
+              <div class="spotlight-wave-scrubber">
+                <div class="bgm-soundwave-container" id="bgm-soundwave-container" title="Waveform">
+                  <canvas id="bgm-soundwave-canvas" class="bgm-soundwave-canvas" height="32"></canvas>
                 </div>
 
-                <!-- Scrubbable Progress Bar -->
                 <div class="bgm-progress-container" id="bgm-progress-container">
                   <div class="bgm-progress-bar" id="bgm-progress-bar">
                     <div class="bgm-progress-fill" id="bgm-progress-fill"></div>
@@ -1730,54 +2104,50 @@ function ensurePlayerDom() {
 
                 <div class="bgm-time-row">
                   <span id="bgm-time-current">00:00</span>
-                  <div class="spotlight-eq" id="bgm-spotlight-eq">
-                    <span></span><span></span><span></span><span></span><span></span>
-                  </div>
                   <span id="bgm-time-total">00:00</span>
                 </div>
+              </div>
 
-                <!-- Controls Panel (Spacious 2-tier layout, no crowding) -->
-                <div class="bgm-controls-panel">
-                  <!-- Row 1: Primary Centered Transport Controls -->
-                  <div class="bgm-transport-row">
-                    <button class="bgm-step-btn" id="bgm-btn-prev" title="Bài trước (Prev)" aria-label="Previous track">
-                      <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
-                    </button>
-                    <button class="bgm-ctrl-play" id="bgm-btn-play" title="Phát / Tạm dừng" aria-label="Play or Pause">
-                      <svg class="icon-play" viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
-                      <svg class="icon-pause" viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
-                    </button>
-                    <button class="bgm-step-btn" id="bgm-btn-next" title="Bài tiếp (Next)" aria-label="Next track">
-                      <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
-                    </button>
-                  </div>
+              <!-- Unified Transport & Volume Bar -->
+              <div class="bgm-transport-bar">
+                <button class="bgm-pill-chip" id="bgm-btn-mode" title="Chế độ phát">
+                  <span id="bgm-mode-label">${ICON_REPEAT_ALL}<span>Lặp tất cả</span></span>
+                </button>
 
-                  <!-- Row 2: Secondary Utilities (Mode, Weather Selector, Volume) -->
-                  <div class="bgm-utility-row">
-                    <div class="utility-left">
-                      <button class="bgm-pill-chip" id="bgm-btn-mode" title="Chế độ phát">
-                        <span id="bgm-mode-label">🔁 TẤT CẢ</span>
-                      </button>
-                      <!-- Weather Selector: 3 direct options (Mưa, Tuyết, Tắt) -->
-                      <div class="bgm-weather-selector" id="bgm-weather-selector" title="Chọn hiệu ứng thời tiết">
-                        <button class="weather-chip-btn" data-weather="rain" id="weather-btn-rain" title="Thời tiết Mưa kính & Sấm sét">
-                          🌧️ MƯA
-                        </button>
-                        <button class="weather-chip-btn" data-weather="snow" id="weather-btn-snow" title="Thời tiết Tuyết rơi & Giáng sinh">
-                          ❄️ TUYẾT
-                        </button>
-                        <button class="weather-chip-btn" data-weather="off" id="weather-btn-off" title="Tắt hiệu ứng thời tiết">
-                          ☁️ TẮT
-                        </button>
-                      </div>
-                    </div>
-                    <div class="bgm-volume-box">
-                      <button class="bgm-mute-btn" id="bgm-btn-mute" title="Tắt / Bật âm">
-                        <span id="bgm-mute-icon">🔊</span>
-                      </button>
-                      <input type="range" class="bgm-volume-slider" id="bgm-volume-slider" min="0" max="1" step="0.01" value="0.7" />
-                    </div>
-                  </div>
+                <div class="bgm-transport-row">
+                  <button class="bgm-step-btn" id="bgm-btn-prev" title="Bài trước" aria-label="Previous track">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" x2="5" y1="19" y2="5"/></svg>
+                  </button>
+                  <button class="bgm-ctrl-play" id="bgm-btn-play" title="Phát / Tạm dừng" aria-label="Play or Pause">
+                    <svg class="icon-play" viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                    <svg class="icon-pause" viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+                  </button>
+                  <button class="bgm-step-btn" id="bgm-btn-next" title="Bài tiếp" aria-label="Next track">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" x2="19" y1="5" y2="19"/></svg>
+                  </button>
+                </div>
+
+                <div class="bgm-volume-box">
+                  <button class="bgm-mute-btn" id="bgm-btn-mute" title="Tắt / Bật âm" aria-label="Mute or unmute">
+                    <span id="bgm-mute-icon">${ICON_VOL_HIGH}</span>
+                  </button>
+                  <input type="range" class="bgm-volume-slider" id="bgm-volume-slider" min="0" max="1" step="0.01" value="0.7" aria-label="Âm lượng" />
+                </div>
+              </div>
+
+              <!-- Atmosphere Selector -->
+              <div class="bgm-atmosphere-bar">
+                <span class="atmosphere-label">Không gian</span>
+                <div class="bgm-weather-selector" id="bgm-weather-selector" title="Chọn hiệu ứng thời tiết">
+                  <button class="weather-chip-btn" data-weather="rain" id="weather-btn-rain" title="Mưa 3D">
+                    ${ICON_RAIN}<span>Mưa 3D</span>
+                  </button>
+                  <button class="weather-chip-btn" data-weather="snow" id="weather-btn-snow" title="Tuyết rơi">
+                    ${ICON_SNOW}<span>Tuyết</span>
+                  </button>
+                  <button class="weather-chip-btn" data-weather="off" id="weather-btn-off" title="Tắt hiệu ứng">
+                    ${ICON_WEATHER_OFF}<span>Tắt</span>
+                  </button>
                 </div>
               </div>
             </div>
@@ -1785,11 +2155,8 @@ function ensurePlayerDom() {
             <!-- Playlist Section -->
             <div class="bgm-playlist-section">
               <div class="playlist-section-header">
-                <div class="playlist-header-left">
-                  <span class="header-prompt">&gt;&gt;</span>
-                  <span class="header-text">KHO NHẠC BẢN QUYỀN (THƯ MỤC MUSIC/)</span>
-                </div>
-                <span class="playlist-count" id="bgm-playlist-count">5 tracks</span>
+                <span class="header-text">Danh sách phát</span>
+                <span class="playlist-count" id="bgm-playlist-count">5 bài</span>
               </div>
 
               <div class="bgm-tracklist" id="bgm-tracklist">
@@ -1820,7 +2187,6 @@ function bindPlayerEvents() {
 
   const modalBackdrop = document.getElementById("bgm-modal-backdrop")
   const modalCloseBtn = document.getElementById("bgm-modal-close-btn")
-  const modalDotClose = document.getElementById("bgm-modal-dot-close")
 
   const btnPlay = document.getElementById("bgm-btn-play")
   const btnPrev = document.getElementById("bgm-btn-prev")
@@ -1856,7 +2222,6 @@ function bindPlayerEvents() {
   quickPlaylist?.addEventListener("click", openModal)
 
   modalCloseBtn?.addEventListener("click", closeModal)
-  modalDotClose?.addEventListener("click", closeModal)
   modalBackdrop?.addEventListener("click", (e) => {
     if (e.target === modalBackdrop) closeModal()
   })
@@ -1901,12 +2266,28 @@ function bindPlayerEvents() {
 
   snowmanCorner?.addEventListener("click", (e) => {
     e.stopPropagation()
-    snowmanCorner.classList.remove("is-bouncing")
+    snowmanCorner.classList.remove("is-bouncing", "is-tooltip-flash")
     void snowmanCorner.offsetWidth // Trigger reflow for re-animation
-    snowmanCorner.classList.add("is-bouncing")
+    snowmanCorner.classList.add("is-bouncing", "is-tooltip-flash")
+    const mode = snowmanCorner.getAttribute("data-weather") || "rain"
+    const quotes =
+      mode === "snow"
+        ? ["Merry Xmas! ❄", "Ho Ho Ho! ⛄", "Stay warm ~ ☕"]
+        : mode === "rain"
+          ? ["Stay cozy ~ ☔", "Meow ~ 🐾", "Happy hacking! ⚡"]
+          : ["root@sec ~ 🐾", "Meow! ⚡", "Coffee time ☕"]
+    const tip = snowmanCorner.querySelector(".snowman-tooltip") as HTMLElement | null
+    if (tip) {
+      const nextIdx = (Number(snowmanCorner.dataset.qIdx || "0") + 1) % quotes.length
+      snowmanCorner.dataset.qIdx = String(nextIdx)
+      tip.textContent = quotes[nextIdx]
+    }
     setTimeout(() => {
       snowmanCorner.classList.remove("is-bouncing")
     }, 650)
+    setTimeout(() => {
+      snowmanCorner.classList.remove("is-tooltip-flash")
+    }, 1800)
   })
 
   btnPlay?.addEventListener("click", togglePlayPause)
@@ -1973,14 +2354,9 @@ function updatePlayVisuals(isPlaying: boolean) {
   const widget = document.getElementById("bgm-floating-widget")
   const disc1 = document.getElementById("bgm-vinyl-disc")
   const disc2 = document.getElementById("bgm-spotlight-disc")
-  const tonearm1 = document.getElementById("bgm-tonearm")
-  const tonearm2 = document.getElementById("bgm-spotlight-tonearm")
-  const notes = document.getElementById("bgm-floating-notes")
   const pillEq = document.getElementById("bgm-pill-eq")
-  const spotEq = document.getElementById("bgm-spotlight-eq")
   const quickPlay = document.getElementById("bgm-quick-play")
   const btnPlay = document.getElementById("bgm-btn-play")
-  const statusBadge = document.getElementById("bgm-status-badge")
   const statusTag = document.getElementById("spotlight-status-tag")
 
   if (isPlaying) {
@@ -1988,17 +2364,12 @@ function updatePlayVisuals(isPlaying: boolean) {
     widget?.classList.add("is-playing")
     disc1?.classList.add("is-spinning")
     disc2?.classList.add("is-spinning")
-    tonearm1?.classList.add("is-active", "is-playing")
-    tonearm2?.classList.add("is-active", "is-playing")
-    notes?.classList.add("is-active", "is-playing")
     pillEq?.classList.add("is-playing", "is-active")
-    spotEq?.classList.add("is-playing", "is-active")
     quickPlay?.classList.add("is-playing")
     btnPlay?.classList.add("is-playing")
 
-    if (statusBadge) statusBadge.textContent = "[BGM ACTIVE]"
     if (statusTag) {
-      statusTag.textContent = "NOW PLAYING"
+      statusTag.textContent = "Đang phát"
       statusTag.className = "spotlight-status-tag tag-playing"
     }
   } else {
@@ -2006,17 +2377,12 @@ function updatePlayVisuals(isPlaying: boolean) {
     widget?.classList.remove("is-playing")
     disc1?.classList.remove("is-spinning")
     disc2?.classList.remove("is-spinning")
-    tonearm1?.classList.remove("is-active", "is-playing")
-    tonearm2?.classList.remove("is-active", "is-playing")
-    notes?.classList.remove("is-active", "is-playing")
     pillEq?.classList.remove("is-playing", "is-active")
-    spotEq?.classList.remove("is-playing", "is-active")
     quickPlay?.classList.remove("is-playing")
     btnPlay?.classList.remove("is-playing")
 
-    if (statusBadge) statusBadge.textContent = "[PAUSED]"
     if (statusTag) {
-      statusTag.textContent = "PAUSED"
+      statusTag.textContent = "Tạm dừng"
       statusTag.className = "spotlight-status-tag tag-paused"
     }
   }
@@ -2028,13 +2394,20 @@ function updatePillInfo() {
   const track = p.playlist[p.currentIndex] || p.playlist[0]
 
   const trackTitle = document.getElementById("bgm-track-title")
+  const pillArtist = document.getElementById("bgm-pill-artist")
   const spotTitle = document.getElementById("bgm-spotlight-title")
   const spotArtist = document.getElementById("bgm-spotlight-artist")
+  const trackCounter = document.getElementById("bgm-track-counter")
 
-  const fullText = `${track.title} • ${track.artist}`
-  if (trackTitle) trackTitle.textContent = fullText
+  if (trackTitle) trackTitle.textContent = track.title
+  if (pillArtist) pillArtist.textContent = track.artist
   if (spotTitle) spotTitle.textContent = track.title
   if (spotArtist) spotArtist.textContent = track.artist
+  if (trackCounter) {
+    const cur = String(p.currentIndex + 1).padStart(2, "0")
+    const tot = String(p.playlist.length).padStart(2, "0")
+    trackCounter.textContent = `${cur} / ${tot}`
+  }
 
   updateModeDisplay()
   updateVolumeIcon()
@@ -2046,25 +2419,33 @@ function updateModeDisplay() {
   if (!p || !modeLabel) return
 
   if (p.mode === "all") {
-    modeLabel.textContent = "🔁 TẤT CẢ"
+    modeLabel.innerHTML = `${ICON_REPEAT_ALL}<span>Lặp tất cả</span>`
   } else if (p.mode === "one") {
-    modeLabel.textContent = "🔂 1 BÀI"
+    modeLabel.innerHTML = `${ICON_REPEAT_ONE}<span>Lặp 1 bài</span>`
   } else {
-    modeLabel.textContent = "🔀 NGẪU NHIÊN"
+    modeLabel.innerHTML = `${ICON_SHUFFLE}<span>Ngẫu nhiên</span>`
   }
 }
 
 function updateVolumeIcon() {
   const p = window.__bgm_player
   const icon = document.getElementById("bgm-mute-icon")
-  if (!p || !icon) return
+  const slider = document.getElementById("bgm-volume-slider") as HTMLInputElement | null
+  if (!p) return
 
+  const effectiveVol = p.isMuted ? 0 : p.audio.volume
+  if (slider) {
+    slider.value = String(effectiveVol)
+    slider.style.setProperty("--vol-pct", `${Math.round(effectiveVol * 100)}%`)
+  }
+
+  if (!icon) return
   if (p.isMuted || p.audio.volume === 0) {
-    icon.textContent = "🔇"
-  } else if (p.audio.volume < 0.4) {
-    icon.textContent = "🔉"
+    icon.innerHTML = ICON_VOL_MUTE
+  } else if (p.audio.volume < 0.45) {
+    icon.innerHTML = ICON_VOL_LOW
   } else {
-    icon.textContent = "🔊"
+    icon.innerHTML = ICON_VOL_HIGH
   }
 }
 
@@ -2098,23 +2479,22 @@ function renderTracklist() {
   const countEl = document.getElementById("bgm-playlist-count")
   if (!p || !tracklist) return
 
-  if (countEl) countEl.textContent = `${p.playlist.length} tracks`
+  if (countEl) countEl.textContent = `${p.playlist.length} bài`
   tracklist.innerHTML = ""
 
   p.playlist.forEach((track, idx) => {
     const isCurrent = idx === p.currentIndex
     const item = document.createElement("div")
     item.className = `bgm-track-item ${isCurrent ? "is-active" : ""}`
-    item.title = `Bấm để phát: ${track.title}`
+    item.title = `Phát: ${track.title}`
 
     item.innerHTML = `
       <div class="track-left">
-        <span class="track-num">${idx + 1 < 10 ? "0" : ""}${idx + 1}</span>
         <div class="track-status-icon">
           ${
             isCurrent
               ? `<div class="item-equalizer"><span></span><span></span><span></span></div>`
-              : `<span class="track-play-icon">▶</span>`
+              : `<span class="track-num">${idx + 1 < 10 ? "0" : ""}${idx + 1}</span>`
           }
         </div>
         <div class="track-meta">
@@ -2123,7 +2503,11 @@ function renderTracklist() {
         </div>
       </div>
       <div class="track-right">
-        <span class="track-badge">${isCurrent ? "[NOW PLAYING]" : "[PLAY]"}</span>
+        ${
+          isCurrent
+            ? `<span class="track-active-dot" aria-label="Đang chọn"></span>`
+            : `<span class="track-play-cue" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>`
+        }
       </div>
     `
 
@@ -2295,22 +2679,59 @@ function optimizeHomeGraphAndModal() {
     }
   })
 
-  // 3. Mobile touch-scroll guard on embedded home graph canvas
+  // 3. Mobile touch-scroll guard & lazy mount on embedded home graph canvas
   document.querySelectorAll<HTMLElement>(".home-graph-canvas-wrapper").forEach((wrapper) => {
     wrapper.classList.remove("is-interactive")
     if (window.innerWidth <= 800 && !wrapper.querySelector(".graph-mobile-guard")) {
       const guard = document.createElement("button")
       guard.type = "button"
       guard.className = "graph-mobile-guard"
-      guard.innerHTML = "<span>👆 Chạm để tương tác đồ thị</span>"
+      guard.innerHTML = "<span>👆 Chạm để mở bản đồ kiến thức</span>"
       guard.addEventListener("click", (e) => {
         e.stopPropagation()
         wrapper.classList.add("is-interactive")
         guard.remove()
+        document.dispatchEvent(new CustomEvent<{}>("graph:mount-local"))
       })
       wrapper.appendChild(guard)
     }
   })
+}
+
+// Inject unobtrusive 8-bit steaming pixel coffee cup inside Hero card
+function initPixelHeroAccent() {
+  const hero = document.querySelector<HTMLElement>(".hero-section")
+  if (!hero || hero.querySelector(".pixel-hero-coffee")) return
+
+  const badge = document.createElement("div")
+  badge.className = "pixel-hero-coffee"
+  badge.setAttribute("aria-hidden", "true")
+  badge.innerHTML = `
+    <svg class="pixel-sprite" viewBox="0 0 16 16" width="32" height="32" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg">
+      <!-- Rising Pixel Steam -->
+      <g class="px-steam-1">
+        <rect x="5" y="2" width="1" height="2" fill="#fde68a" />
+        <rect x="6" y="4" width="1" height="2" fill="#f5b82e" />
+      </g>
+      <g class="px-steam-2">
+        <rect x="9" y="1" width="1" height="2" fill="#fb923c" />
+        <rect x="8" y="3" width="1" height="2" fill="#fde68a" />
+      </g>
+      <!-- Coffee Surface & Mug -->
+      <rect x="4" y="7" width="7" height="1" fill="#78350f" />
+      <rect x="4" y="8" width="7" height="6" fill="#d4d4d8" />
+      <rect x="4" y="8" width="1" height="6" fill="#f4f4f5" />
+      <rect x="10" y="8" width="1" height="6" fill="#a1a1aa" />
+      <rect x="5" y="14" width="5" height="1" fill="#71717a" />
+      <!-- Mug Handle -->
+      <rect x="11" y="9" width="2" height="1" fill="#a1a1aa" />
+      <rect x="12" y="10" width="1" height="2" fill="#a1a1aa" />
+      <rect x="11" y="12" width="2" height="1" fill="#71717a" />
+      <!-- Gold Emblem Pixel -->
+      <rect x="7" y="10" width="1" height="2" fill="#f5b82e" />
+    </svg>
+  `
+  hero.appendChild(badge)
 }
 
 // 6. Robust Lifecycle hook: runs once for singleton setup, preserves continuity on SPA transitions
@@ -2335,6 +2756,7 @@ function onNav() {
   initExplorerWheelHandler()
   initMobileExplorerDrawer()
   optimizeHomeGraphAndModal()
+  initPixelHeroAccent()
 }
 
 document.addEventListener("nav", onNav)
